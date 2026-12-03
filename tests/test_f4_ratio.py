@@ -251,7 +251,8 @@ class F4RatioTests(unittest.TestCase):
         af = allele_data(noisy=True)
         af.afs.loc[af.afs.index[:3], "A"] = np.nan
         af.afs.loc[af.afs.index[8:12], "R"] = np.nan
-        blocks = afs_to_f2_blocks(af, poly_only=False, apply_corr=False, verbose=False)["f2_blocks"]
+        blocks = afs_to_f2_blocks(af, poly_only=False, apply_corr=False,
+                                 allsnps=True, verbose=False)["f2_blocks"]
         result = admixpy.f4_ratio(blocks, **POPS, verbose=False, return_blocks=True)
         # Independently pool each f2 pair using its own actual observations.
         def f4(first, keep):

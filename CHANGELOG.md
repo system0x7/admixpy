@@ -2,6 +2,23 @@
 
 All notable changes to AdmixPy are documented in this file.
 
+## 1.3.0 - 2026-12-01
+
+- Add streaming `snp_counts` and `SNPCountsResult` for individual and population
+  SNP coverage, shared observed/two-allele panels, `allsnps=False` analysis
+  previews, and optional leave-one-population-out diagnostics. Support all
+  four genotype formats, existing SNP filters, pseudohaploid adjustment,
+  individual selection, and zero-count results for empty panels.
+
+- Default F2 and F2 block construction to `poly_only=False`. Correct the
+  segregating-site filter to retain equal intermediate allele frequencies,
+  preserving the negative finite-sample terms needed for unbiased F2.
+- Add direct-genotype F2 `allsnps` modes: False intersects actual estimator
+  eligibility across requested populations, including two observed allele
+  copies for corrected F2; True retains sites per population pair. No extra
+  `minac2=True` is needed for a shared corrected F2 panel. Existing cache
+  objects preserve their original panels; `allsnps=True` requires genotypes.
+
 ## 1.2.0 - 2026-11-19
 
 - Add `pca` for reference genotype PCA, optional projection in the same call,

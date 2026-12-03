@@ -11,7 +11,15 @@ import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
 
-from .genotypes import AfData, anygeno_to_afs, discard_from_aftable, get_block_lengths, is_polymorphic, iter_geno_to_afs
+from .genotypes import (
+    AfData,
+    _aftable_keep_mask,
+    _prepare_allele_frequencies,
+    anygeno_to_afs,
+    discard_from_aftable,
+    get_block_lengths,
+    is_polymorphic,
+)
 
 
 def _log(message: str, verbose: bool):
@@ -393,6 +401,7 @@ def mats_to_f2arr(
     apply_corr: bool = True,
     verbose: bool = False,
     population_labels: Sequence[Sequence[str]] | None = None,
+    poly_only: bool = False,
 ) -> np.ndarray:
     a1, a2 = np.asarray(afmat1, float), np.asarray(afmat2, float)
     c1, c2 = np.asarray(countmat1, float), np.asarray(countmat2, float)
@@ -415,6 +424,10 @@ def mats_to_f2arr(
             corr1 = _sample_bias_correction(a1[start:stop], c1[start:stop])
             corr2 = _sample_bias_correction(a2[start:stop], c2[start:stop])
             vals = vals - (corr1.T[:, None, :] + corr2.T[None, :, :])
+        if poly_only:
+            left, right = a1[start:stop].T[:, None, :], a2[start:stop].T[None, :, :]
+            segregating = (np.maximum(left, right) > 0) & (np.minimum(left, right) < 1)
+            vals = np.where(segregating, vals, np.nan)
         if snpwt is not None:
             vals = vals * snpwt[start:stop][None, None, :]
         with np.errstate(invalid="ignore"):
@@ -440,17 +453,24 @@ def mats_to_aparr(afmat1, afmat2, countmat1, countmat2, block_lengths, snpwt=Non
     return out
 
 
-def mats_to_ctarr(afmat1, afmat2, block_lengths, verbose: bool = False) -> np.ndarray:
+def mats_to_ctarr(afmat1, afmat2, block_lengths, verbose: bool = False,
+                  poly_only: bool = False) -> np.ndarray:
     # Per-block finite-pair availability fraction for each pop1 x pop2 cell.
     # Multiply by the corresponding block length to obtain a raw SNP count.
-    a1 = np.isfinite(np.asarray(afmat1, float)).astype(float)
-    a2 = np.isfinite(np.asarray(afmat2, float)).astype(float)
+    vals1, vals2 = np.asarray(afmat1, float), np.asarray(afmat2, float)
+    a1 = np.isfinite(vals1).astype(float)
+    a2 = np.isfinite(vals2).astype(float)
     out = np.empty((a1.shape[1], a2.shape[1], len(block_lengths)), dtype=float)
     start = 0
     for b, n in enumerate(block_lengths):
         stop = start + int(n)
         _log_block("count", b, len(block_lengths), start, stop, verbose)
-        out[:, :, b] = (a1[start:stop].T @ a2[start:stop]) / int(n)
+        if poly_only:
+            left, right = vals1[start:stop].T[:, None, :], vals2[start:stop].T[None, :, :]
+            out[:, :, b] = np.mean((np.maximum(left, right) > 0)
+                                   & (np.minimum(left, right) < 1), axis=2)
+        else:
+            out[:, :, b] = (a1[start:stop].T @ a2[start:stop]) / int(n)
         start = stop
     return out
 
@@ -536,10 +556,11 @@ def afs_to_f2_blocks(
     outpop: str | None = None,
     afprod: bool = False,
     fst: bool = False,
-    poly_only: Sequence[str] | bool = ("f2",),
+    poly_only: Sequence[str] | bool = False,
     apply_corr: bool = True,
     stats: Sequence[str] | None = None,
     verbose: bool = True,
+    allsnps: bool = False,
 ):
     pops = list(afdat.afs.columns)
     pops1 = pops if pops1 is None else list(pops1)
@@ -555,7 +576,21 @@ def afs_to_f2_blocks(
         snpwt_all = 1 / (p * (1 - p))
 
     def build(stat: str) -> F2Blocks:
-        use = poly if stat in poly_only else np.ones(len(poly), dtype=bool)
+        use = poly.copy() if stat in poly_only else np.ones(len(poly), dtype=bool)
+        if stat == "f2" and not allsnps:
+            # Corrected F2 needs >1 allele, not just population presence.
+            required = list(dict.fromkeys([*pops1, *pops2]))
+            use &= np.isfinite(afdat.afs[required].to_numpy(float)).all(axis=1)
+            if apply_corr:
+                counts = afdat.counts[required].to_numpy(float)
+                use &= (np.isfinite(counts) & (counts > 1)).all(axis=1)
+            if snpwt_all is not None:
+                use &= np.isfinite(snpwt_all)
+            if not np.any(use):
+                detail = (" Corrected F2 requires at least two observed allele copies "
+                          "in every requested population." if apply_corr else "")
+                raise ValueError("No SNPs remain on the common F2 panel." + detail
+                                 + " Use allsnps=True for pair-specific panels.")
         snp = afdat.snpfile.loc[use].reset_index(drop=True)
         bl = get_block_lengths(snp, blgsize)
         a1, a2 = afdat.afs.loc[use, pops1], afdat.afs.loc[use, pops2]
@@ -573,13 +608,15 @@ def afs_to_f2_blocks(
                 apply_corr,
                 verbose=verbose,
                 population_labels=(pops1, pops2),
+                poly_only=allsnps and stat in poly_only,
             )
             count_a1, count_a2 = a1.copy(), a2.copy()
             if apply_corr:
                 count_a1 = count_a1.mask(c1 <= 1)
                 count_a2 = count_a2.mask(c2 <= 1)
             snp_counts = np.rint(
-                mats_to_ctarr(count_a1, count_a2, bl, verbose=False) * np.asarray(bl)[None, None, :]
+                mats_to_ctarr(count_a1, count_a2, bl, verbose=False,
+                              poly_only=allsnps and stat in poly_only) * np.asarray(bl)[None, None, :]
             )
         elif stat == "ap":
             arr = mats_to_aparr(a1, a2, c1, c2, bl, snpwt, apply_corr, verbose=verbose)
@@ -622,7 +659,7 @@ def f2_from_geno(
     inds=None,
     pops=None,
     blgsize: float = 0.05,
-    maxmiss: float = 0,
+    maxmiss: float | None = None,
     minmaf: float = 0,
     maxmaf: float = 0.5,
     pops2=None,
@@ -634,7 +671,7 @@ def f2_from_geno(
     keepsnps=None,
     afprod: bool = False,
     fst: bool = False,
-    poly_only: Sequence[str] | bool = ("f2",),
+    poly_only: Sequence[str] | bool = False,
     minac2: bool | int = False,
     format: str | None = None,
     adjust_pseudohaploid=True,
@@ -643,7 +680,16 @@ def f2_from_geno(
     remove_na: bool = False,
     apply_corr: bool = True,
     verbose: bool = True,
+    allsnps: bool = False,
 ) -> F2Blocks:
+    """Build F2 blocks on a common or pair-specific SNP panel.
+
+    allsnps=False intersects estimator eligibility across requested populations,
+    including >1 observed allele when apply_corr=True. allsnps=True retains
+    available sites per pair; explicit filters still apply in either mode.
+    """
+    if maxmiss is None:
+        maxmiss = 1 if allsnps else 0
     if inds is None and pops is not None and pops2 is not None:
         pops = list(dict.fromkeys(list(pops) + list(pops2)))
     afdat = anygeno_to_afs(
@@ -682,6 +728,7 @@ def f2_from_geno(
         apply_corr=apply_corr,
         stats=("ap",) if afprod else ("fst",) if fst else ("f2",),
         verbose=verbose,
+        allsnps=allsnps,
     )
     blocks = arrs["ap_blocks"] if afprod else arrs["fst_blocks"] if fst else arrs["f2_blocks"]
     if afprod:
@@ -929,13 +976,17 @@ def read_f2(f2_dir: str | Path, pops: Sequence[str] | None = None, pops2: Sequen
 
 def get_f2(data, pops=None, pops2=None, **kwargs) -> F2Blocks:
     allsnps = kwargs.pop("allsnps", False)
-    if allsnps:
-        raise ValueError("get_f2() cannot cache allsnps=True statistics; batch direct f4 calls with allsnps=True instead")
     if isinstance(data, F4ModelCache):
+        if allsnps:
+            raise ValueError(_ALLSNPS_DIRECT_ERROR)
         return data.blocks.subset(pops, pops2)
     if isinstance(data, F2Blocks):
+        if allsnps:
+            raise ValueError(_ALLSNPS_DIRECT_ERROR)
         return data.subset(pops, pops2)
     if isinstance(data, (str, Path)) and Path(data).is_dir():
+        if allsnps:
+            raise ValueError(_ALLSNPS_DIRECT_ERROR)
         type_ = kwargs.get("type")
         if type_ is None:
             if kwargs.get("fst"):
@@ -945,7 +996,7 @@ def get_f2(data, pops=None, pops2=None, **kwargs) -> F2Blocks:
             else:
                 type_ = "f2"
         return read_f2(data, pops, pops2, type=type_, remove_na=kwargs.get("remove_na", False))
-    return f2_from_geno(data, pops=pops, pops2=pops2, **kwargs)
+    return f2_from_geno(data, pops=pops, pops2=pops2, allsnps=allsnps, **kwargs)
 
 
 def est_to_loo(blocks: F2Blocks | np.ndarray, block_lengths: Sequence[int] | None = None):
@@ -1268,6 +1319,8 @@ def f2(
     *,
     unique_only: bool = True,
     resampling: str = "pairwise_counts",
+    allsnps: bool = False,
+    poly_only: Sequence[str] | bool = False,
     **kwargs,
 ) -> pd.DataFrame:
     """Pairwise f2 estimates with pair-count or nominal-block resampling.
@@ -1275,6 +1328,10 @@ def f2(
     By default, blocks are weighted by the number of finite SNPs for each
     population pair and the result includes an ``n`` column. Set
     ``resampling='nominal_blocks'`` to weight every pair by nominal block size.
+    Direct genotypes use a common estimator-eligible SNP panel by default;
+    allsnps=True instead uses available SNPs per pair. poly_only=False retains
+    fixed sites. Precomputed blocks keep their existing panels and support
+    only allsnps=False, matching the other statistics APIs.
     """
     resampling = _validate_resampling(resampling)
     kwargs = dict(kwargs)
@@ -1286,7 +1343,8 @@ def f2(
         requested_pops = [pop1] if isinstance(pop1, str) else list(pop1)
     if pop2 is not None:
         requested_pops2 = [pop2] if isinstance(pop2, str) else list(pop2)
-    blocks = get_f2(data, pops=requested_pops, pops2=requested_pops2, **kwargs)
+    blocks = get_f2(data, pops=requested_pops, pops2=requested_pops2,
+                    allsnps=allsnps, poly_only=poly_only, **kwargs)
     p1s = blocks.pops1 if pop1 is None else [pop1] if isinstance(pop1, str) else list(pop1)
     p2s = blocks.pops2 if pop2 is None else [pop2] if isinstance(pop2, str) else list(pop2)
     pairs = list(combinations_with_replacement(p1s, 2)) if pop2 is None and unique_only else list(product(p1s, p2s))
@@ -1692,127 +1750,99 @@ def _f4_matmul_block(block, left, right, left_i, right_i, snpwt=None):
     return estimates, counts
 
 
-def _f4_direct_blocks_from_afs(
-    afdat: AfData,
-    combos: pd.DataFrame,
-    blgsize: float = 0.05,
-    allsnps: bool = False,
-    poly_only: bool = False,
-    snpwt: Sequence[float] | None = None,
-    apply_corr: bool = True,
-    stat_name: str = "f4",
-    normalize_by_target_het: bool = False,
-    covariance: bool = True,
-    verbose: bool = True,
-    singleton_warning: _SingletonWarningSummary | None = None,
-) -> BlockStats:
-    cols = ["pop1", "pop2", "pop3", "pop4"]
-    combos = combos.reset_index(drop=True).copy()
-    missing_cols = [c for c in cols if c not in combos.columns]
-    if missing_cols:
-        raise ValueError(f"f4 combinations are missing columns: {missing_cols}")
-    if "model" not in combos.columns:
-        combos["model"] = 1
+class _DirectContrasts:
+    def __init__(self, combos, pops, *, allsnps, poly_only, apply_corr, normalize_by_target_het):
+        cols = ["pop1", "pop2", "pop3", "pop4"]
+        combos = combos.reset_index(drop=True).copy()
+        missing_cols = [c for c in cols if c not in combos.columns]
+        if missing_cols:
+            raise ValueError(f"f4 combinations are missing columns: {missing_cols}")
+        if "model" not in combos.columns:
+            combos["model"] = 1
 
-    pops = list(afdat.afs.columns)
-    missing = sorted(set(combos[cols].to_numpy().reshape(-1)) - set(pops))
-    if missing:
-        raise ValueError(f"Populations missing from allele-frequency table: {missing}")
+        missing = sorted(set(combos[cols].to_numpy().reshape(-1)) - set(pops))
+        if missing:
+            raise ValueError(f"Populations missing from allele-frequency table: {missing}")
 
-    arr = afdat.afs.to_numpy(float)
-    count_arr = afdat.counts.to_numpy(float)
-    pop_i = {p: i for i, p in enumerate(pops)}
-    combo_rows = tuple(combos.itertuples(index=False))
-    model_values = combos["model"].to_numpy()
-    idx = np.asarray([[pop_i[getattr(row, c)] for c in cols] for row in combo_rows], dtype=int)
-    correction_coefficients = np.zeros((len(combos), len(pops)), dtype=float)
-    for stat_i, row in enumerate(combo_rows):
-        first: dict[str, float] = {}
-        second: dict[str, float] = {}
-        first[row.pop1] = first.get(row.pop1, 0.0) + 1.0
-        first[row.pop2] = first.get(row.pop2, 0.0) - 1.0
-        second[row.pop3] = second.get(row.pop3, 0.0) + 1.0
-        second[row.pop4] = second.get(row.pop4, 0.0) - 1.0
-        for pop in set(first) | set(second):
-            correction_coefficients[stat_i, pop_i[pop]] = first.get(pop, 0.0) * second.get(pop, 0.0)
-    required_by_stat = tuple(
-        np.flatnonzero(correction_coefficients[stat_i] != 0)
-        for stat_i in range(len(combos))
-    )
-    correction_pops = np.flatnonzero(np.any(correction_coefficients != 0, axis=0))
-    correction_labels = [pops[i] for i in correction_pops]
-    block_lengths = get_block_lengths(afdat.snpfile, blgsize)
-    if correction_pops.size:
-        pairs = ((arr[:, correction_pops], count_arr[:, correction_pops]),)
-        if singleton_warning is None:
-            _warn_singleton_observations(
-                stat_name,
-                apply_corr,
-                *pairs,
-                block_lengths=block_lengths,
-                population_labels=(correction_labels,),
-            )
-        else:
-            singleton_warning.observe(
-                block_lengths,
-                *pairs,
-                population_labels=(correction_labels,),
-            )
-    nstats = len(combos)
-    out = np.full((nstats, len(block_lengths)), np.nan, dtype=float)
-    denominator = np.full_like(out, np.nan) if normalize_by_target_het else None
-    snp_counts = np.zeros((nstats, len(block_lengths)), dtype=float)
-    snpwt = None if snpwt is None else np.asarray(snpwt, float)
-    if snpwt is not None and len(snpwt) != arr.shape[0]:
-        raise ValueError("snpwt must have one value per retained SNP")
+        pop_i = {p: i for i, p in enumerate(pops)}
+        combo_rows = tuple(combos.itertuples(index=False))
+        model_values = combos["model"].to_numpy()
+        idx = np.asarray([[pop_i[getattr(row, c)] for c in cols] for row in combo_rows], dtype=int)
+        correction_coefficients = np.zeros((len(combos), len(pops)), dtype=float)
+        for stat_i, row in enumerate(combo_rows):
+            first: dict[str, float] = {}
+            second: dict[str, float] = {}
+            first[row.pop1] = first.get(row.pop1, 0.0) + 1.0
+            first[row.pop2] = first.get(row.pop2, 0.0) - 1.0
+            second[row.pop3] = second.get(row.pop3, 0.0) + 1.0
+            second[row.pop4] = second.get(row.pop4, 0.0) - 1.0
+            for pop in set(first) | set(second):
+                correction_coefficients[stat_i, pop_i[pop]] = first.get(pop, 0.0) * second.get(pop, 0.0)
+        required_by_stat = tuple(
+            np.flatnonzero(correction_coefficients[stat_i] != 0)
+            for stat_i in range(len(combos))
+        )
+        correction_pops = np.flatnonzero(np.any(correction_coefficients != 0, axis=0))
+        correction_labels = [pops[i] for i in correction_pops]
+        self.rows = combos.drop(columns=["model"]) if set(combos["model"]) == {1} else combos
+        self.indices = idx
+        self.model_values = model_values
+        self.correction_coefficients = correction_coefficients
+        self.required_by_stat = required_by_stat
+        self.correction_pops = correction_pops
+        self.correction_labels = correction_labels
+        self.allsnps = allsnps
+        self.poly_only = poly_only
+        self.apply_corr = apply_corr
+        self.normalize_by_target_het = normalize_by_target_het
+        self.model_indices = {}
+        if not allsnps:
+            for model, sub in combos.groupby("model", sort=False):
+                model_pops = sorted(set(sub[cols].to_numpy().reshape(-1)))
+                self.model_indices[model] = [pop_i[pop] for pop in model_pops]
+        self.groups = []
+        if not normalize_by_target_het and not (allsnps and poly_only):
+            eligible = ~np.any(correction_coefficients != 0, axis=1)
+            self.groups = _f4_matmul_groups(idx, model_values, eligible)
+        scalar_stats = np.ones(len(combos), dtype=bool)
+        for _, take, *_ in self.groups:
+            scalar_stats[take] = False
+        self.scalar_indices = np.flatnonzero(scalar_stats)
 
-    use_by_model: dict[object, np.ndarray] = {}
-    if not allsnps:
-        for model, sub in combos.groupby("model", sort=False):
-            model_pops = sorted(set(sub[cols].to_numpy().reshape(-1)))
-            model_idx = [pop_i[p] for p in model_pops]
-            use = np.isfinite(arr[:, model_idx]).all(axis=1)
-            if poly_only:
-                vals = arr[:, model_idx]
-                # Direct ADMIXTOOLS statistics retain segregating sites even
-                # when every population has the same non-boundary frequency.
-                # Only sites fixed at 0 or fixed at 1 are monomorphic here.
-                use &= (np.nanmax(vals, axis=1) > 0) & (np.nanmin(vals, axis=1) < 1)
-            use_by_model[model] = use
+    def compute_block(self, block, count_block, block_snpwt, *, use_matmul):
+        allsnps, poly_only = self.allsnps, self.poly_only
+        apply_corr, normalize_by_target_het = self.apply_corr, self.normalize_by_target_het
+        nstats = len(self.indices)
+        out = np.full(nstats, np.nan)
+        denominator = np.full_like(out, np.nan) if normalize_by_target_het else None
+        snp_counts = np.zeros(nstats)
+        groups = self.groups if use_matmul else []
+        scalar_indices = self.scalar_indices if use_matmul else range(nstats)
+        use_by_model: dict[object, np.ndarray] = {}
+        if not allsnps:
+            for model, model_idx in self.model_indices.items():
+                use = np.isfinite(block[:, model_idx]).all(axis=1)
+                if poly_only:
+                    vals = block[:, model_idx]
+                    # Direct ADMIXTOOLS statistics retain segregating sites even
+                    # when every population has the same non-boundary frequency.
+                    # Only sites fixed at 0 or fixed at 1 are monomorphic here.
+                    use &= (np.nanmax(vals, axis=1) > 0) & (np.nanmin(vals, axis=1) < 1)
+                use_by_model[model] = use
 
-    groups = []
-    if (
-        not normalize_by_target_het
-        and not (allsnps and poly_only)
-        and (snpwt is None or np.isfinite(snpwt).all())
-    ):
-        eligible = ~np.any(correction_coefficients != 0, axis=1)
-        groups = _f4_matmul_groups(idx, model_values, eligible)
-    scalar_stats = np.ones(nstats, dtype=bool)
-    for _, take, *_ in groups:
-        scalar_stats[take] = False
-    scalar_indices = np.flatnonzero(scalar_stats)
-
-    start = 0
-    for b, n in enumerate(block_lengths):
-        stop = start + int(n)
-        _log_block(f"direct {stat_name}", b, len(block_lengths), start, stop, verbose)
-        block = arr[start:stop]
-        count_block = count_arr[start:stop]
-        block_snpwt = None if snpwt is None else snpwt[start:stop]
         for model, take, left, right, left_i, right_i in groups:
-            use = slice(None) if allsnps else use_by_model[model][start:stop]
+            use = slice(None) if allsnps else use_by_model[model]
             weights = None if block_snpwt is None else block_snpwt[use]
-            out[take, b], snp_counts[take, b] = _f4_matmul_block(
+            out[take], snp_counts[take] = _f4_matmul_block(
                 block[use], left, right, left_i, right_i, weights,
             )
         for stat_i in scalar_indices:
-            p = idx[stat_i]
+            p = self.indices[stat_i]
             vals = block[:, p]
             use = (
                 np.isfinite(vals).all(axis=1)
                 if allsnps
-                else use_by_model[model_values[stat_i]][start:stop].copy()
+                else use_by_model[self.model_values[stat_i]].copy()
             )
             if allsnps and poly_only:
                 finite_vals = vals[use]
@@ -1822,8 +1852,8 @@ def _f4_direct_blocks_from_afs(
                         (np.max(finite_vals, axis=1) > 0)
                         & (np.min(finite_vals, axis=1) < 1)
                     )
-            correction = correction_coefficients[stat_i]
-            required = required_by_stat[stat_i]
+            correction = self.correction_coefficients[stat_i]
+            required = self.required_by_stat[stat_i]
             if apply_corr and required.size:
                 use &= np.isfinite(count_block[:, required]).all(axis=1)
                 use &= (count_block[:, required] > 1).all(axis=1)
@@ -1843,7 +1873,7 @@ def _f4_direct_blocks_from_afs(
                     f4vals = f4vals - correction[pop_idx] * corr
             if block_snpwt is not None:
                 f4vals = f4vals * block_snpwt[use]
-            out[stat_i, b] = float(np.mean(f4vals))
+            out[stat_i] = float(np.mean(f4vals))
             if normalize_by_target_het:
                 target_p = block[use, target_idx]
                 target_n = count_block[use, target_idx]
@@ -1852,10 +1882,62 @@ def _f4_direct_blocks_from_afs(
                     # Normalized f3 is a ratio of two SNP-weighted sums.  Apply
                     # the same optional outgroup weight to both components.
                     target_het = target_het * block_snpwt[use]
-                denominator[stat_i, b] = float(np.mean(target_het))
-            snp_counts[stat_i, b] = int(use.sum())
-        start = stop
+                denominator[stat_i] = float(np.mean(target_het))
+            snp_counts[stat_i] = int(use.sum())
+        return out, denominator, snp_counts
 
+
+def _f4_direct_blocks_from_afs(
+    afdat: AfData,
+    combos: pd.DataFrame,
+    blgsize: float = 0.05,
+    allsnps: bool = False,
+    poly_only: bool = False,
+    snpwt: Sequence[float] | None = None,
+    apply_corr: bool = True,
+    stat_name: str = "f4",
+    normalize_by_target_het: bool = False,
+    covariance: bool = True,
+    verbose: bool = True,
+) -> BlockStats:
+    plan = _DirectContrasts(
+        combos, list(afdat.afs.columns), allsnps=allsnps, poly_only=poly_only,
+        apply_corr=apply_corr, normalize_by_target_het=normalize_by_target_het,
+    )
+    arr, count_arr = afdat.afs.to_numpy(float), afdat.counts.to_numpy(float)
+    block_lengths = get_block_lengths(afdat.snpfile, blgsize)
+    if plan.correction_pops.size:
+        indices = plan.correction_pops
+        _warn_singleton_observations(
+            stat_name, apply_corr, (arr[:, indices], count_arr[:, indices]),
+            block_lengths=block_lengths, population_labels=(plan.correction_labels,),
+        )
+    snpwt = None if snpwt is None else np.asarray(snpwt, float)
+    if snpwt is not None and len(snpwt) != len(arr):
+        raise ValueError("snpwt must have one value per retained SNP")
+    use_matmul = snpwt is None or np.isfinite(snpwt).all()
+    out = np.full((len(combos), len(block_lengths)), np.nan)
+    denominator = np.full_like(out, np.nan) if normalize_by_target_het else None
+    snp_counts = np.zeros_like(out)
+    start = 0
+    for b, length in enumerate(block_lengths):
+        stop = start + int(length)
+        _log_block(f"direct {stat_name}", b, len(block_lengths), start, stop, verbose)
+        weights = None if snpwt is None else snpwt[start:stop]
+        out[:, b], block_den, snp_counts[:, b] = plan.compute_block(
+            arr[start:stop], count_arr[start:stop], weights, use_matmul=use_matmul,
+        )
+        if denominator is not None:
+            denominator[:, b] = block_den
+        start = stop
+    return _finalize_direct_blocks(
+        plan.rows, stat_name, out, denominator, snp_counts, block_lengths, covariance,
+    )
+
+
+def _finalize_direct_blocks(rows, stat_name, out, denominator, snp_counts, block_lengths, covariance):
+    normalize_by_target_het = denominator is not None
+    nstats = len(rows)
     effective_lengths = np.nanmax(snp_counts, axis=0)
     effective_lengths = np.where(effective_lengths > 0, effective_lengths, block_lengths).astype(float)
     if normalize_by_target_het:
@@ -1871,7 +1953,6 @@ def _f4_direct_blocks_from_afs(
         contributes = np.asarray([jack.contributes for jack in jacks], bool)
         cov = _influence_covariance(influence, contributes) if covariance else None
         result_blocks = out
-    rows = combos.drop(columns=["model"]) if set(combos["model"]) == {1} else combos
     stats = BlockStats(rows=rows.reset_index(drop=True), blocks=result_blocks, block_lengths=effective_lengths, stat=stat_name, loo=loo, est=est, cov=cov)
     if not covariance and not normalize_by_target_het:
         stats.variances = _influence_variances(influence, contributes)
@@ -1919,7 +2000,7 @@ def f4_stats_from_geno(
     if maxmiss is None:
         maxmiss = 1 if allsnps or "model" in popcombs.columns else 0
     if stream:
-        return _f4_stats_from_geno_stream(
+        return _direct_stats_from_geno_stream(
             pref,
             popcombs,
             blgsize=blgsize,
@@ -1992,27 +2073,43 @@ def _f3_direct_blocks_from_afs(
     apply_corr: bool = True,
     outgroupmode: bool = False,
     verbose: bool = True,
-    singleton_warning: _SingletonWarningSummary | None = None,
 ) -> BlockStats:
     cols = ["pop1", "pop2", "pop3"]
     missing_cols = [col for col in cols if col not in combos.columns]
     if missing_cols:
         raise ValueError(f"f3 combinations are missing columns: {missing_cols}")
     combos = combos.reset_index(drop=True).copy()
-    if singleton_warning is None:
-        target_has_two = {}
-        for pop in combos["pop1"].unique():
-            af = afdat.afs[pop].to_numpy(float)
-            count = afdat.counts[pop].to_numpy(float)
-            target_has_two[pop] = bool(
-                np.any(np.isfinite(af) & np.isfinite(count) & (count > 1))
-            )
-        _validate_f3_targets(
-            combos,
-            target_has_two,
-            apply_corr=apply_corr,
-            outgroupmode=outgroupmode,
+    target_has_two = {}
+    for pop in combos["pop1"].unique():
+        af = afdat.afs[pop].to_numpy(float)
+        count = afdat.counts[pop].to_numpy(float)
+        target_has_two[pop] = bool(
+            np.any(np.isfinite(af) & np.isfinite(count) & (count > 1))
         )
+    _validate_f3_targets(
+        combos,
+        target_has_two,
+        apply_corr=apply_corr,
+        outgroupmode=outgroupmode,
+    )
+    stats = _f4_direct_blocks_from_afs(
+        afdat,
+        _f3_contrasts(combos),
+        blgsize=blgsize,
+        allsnps=allsnps,
+        poly_only=poly_only,
+        snpwt=snpwt,
+        apply_corr=apply_corr,
+        stat_name="f3",
+        normalize_by_target_het=not outgroupmode,
+        verbose=verbose,
+    )
+    stats.rows = combos[cols].copy()
+    stats.stat = "f3"
+    return stats
+
+
+def _f3_contrasts(combos):
     mapped = pd.DataFrame(
         {
             "pop1": combos["pop1"],
@@ -2023,22 +2120,7 @@ def _f3_direct_blocks_from_afs(
     )
     if "model" in combos.columns:
         mapped["model"] = combos["model"]
-    stats = _f4_direct_blocks_from_afs(
-        afdat,
-        mapped,
-        blgsize=blgsize,
-        allsnps=allsnps,
-        poly_only=poly_only,
-        snpwt=snpwt,
-        apply_corr=apply_corr,
-        stat_name="f3",
-        normalize_by_target_het=not outgroupmode,
-        verbose=verbose,
-        singleton_warning=singleton_warning,
-    )
-    stats.rows = combos[cols].copy()
-    stats.stat = "f3"
-    return stats
+    return mapped
 
 
 def _validate_f3_targets(
@@ -2074,396 +2156,118 @@ def _validate_f3_targets(
         )
 
 
-def _concat_afdata(parts: Sequence[AfData]) -> AfData:
-    if not parts:
-        raise ValueError("Cannot concatenate an empty allele-frequency block")
-    snp = pd.concat([part.snpfile for part in parts], ignore_index=True)
-    afs = pd.concat([part.afs.reset_index(drop=True) for part in parts], ignore_index=True)
-    counts = pd.concat([part.counts.reset_index(drop=True) for part in parts], ignore_index=True)
-    afs.index = snp["SNP"]
-    counts.index = snp["SNP"]
-    return AfData(afs, counts, snp)
-
-
-def _f4_stats_from_geno_stream(
-    pref: str | Path,
-    popcombs: pd.DataFrame,
-    *,
-    blgsize: float,
-    maxmiss: float,
-    minmaf: float,
-    maxmaf: float,
-    minac2: bool | int,
-    outpop: str | None,
-    outpop_scale: bool,
-    transitions: bool,
-    transversions: bool,
-    auto_only: bool,
-    keepsnps,
-    allsnps: bool,
-    poly_only: bool,
-    apply_corr: bool,
-    format: str | None,
-    adjust_pseudohaploid,
-    chunk_size: int,
-    verbose: bool,
-    covariance: bool,
-) -> BlockStats:
-    """Two-pass, bounded-memory direct f4 computation."""
-    cols = ["pop1", "pop2", "pop3", "pop4"]
-    combos = popcombs.reset_index(drop=True).copy()
-    pops = list(dict.fromkeys(combos[cols].to_numpy().reshape(-1)))
-    if outpop is not None and outpop not in pops:
-        pops.append(outpop)
-
-    minac2_pops: list[str] | None = None
-    if minac2 == 2 and keepsnps is None:
-        max_counts = {pop: 0.0 for pop in pops}
-        for chunk in iter_geno_to_afs(
-            pref,
-            pops=pops,
-            format=format,
-            adjust_pseudohaploid=adjust_pseudohaploid,
-            chunk_size=chunk_size,
-            verbose=False,
-        ):
-            for pop in pops:
-                values = chunk.counts[pop].to_numpy(float)
-                if values.size:
-                    max_counts[pop] = max(max_counts[pop], float(np.nanmax(values)))
-        minac2_pops = [pop for pop, maximum in max_counts.items() if maximum > 1]
-
-    keep_chunks: list[np.ndarray] = []
-    retained_snp_parts: list[pd.DataFrame] = []
-    _log("Filtering SNPs (streaming pass 1/2)", verbose)
-    for chunk in iter_geno_to_afs(
-        pref,
-        pops=pops,
-        format=format,
-        adjust_pseudohaploid=adjust_pseudohaploid,
-        chunk_size=chunk_size,
-        verbose=verbose,
-    ):
-        try:
-            filter_snp = chunk.snpfile.copy()
-            filter_snp["_stream_row"] = np.arange(len(filter_snp))
-            filtered = discard_from_aftable(
-                AfData(chunk.afs, chunk.counts, filter_snp),
-                maxmiss=maxmiss,
-                minmaf=minmaf,
-                maxmaf=maxmaf,
-                minac2=False if minac2_pops is not None else minac2,
-                outpop=outpop,
-                transitions=transitions,
-                transversions=transversions,
-                auto_only=auto_only,
-                keepsnps=keepsnps,
-                poly_only=False,
-            )
-            keep = np.zeros(len(chunk.snpfile), dtype=bool)
-            keep[filtered.snpfile["_stream_row"].to_numpy(int)] = True
-            if minac2_pops:
-                keep &= (chunk.counts[minac2_pops].to_numpy(float) > 1).all(axis=1)
-            if np.any(keep):
-                retained_snp_parts.append(chunk.snpfile.loc[keep].reset_index(drop=True))
-        except ValueError as err:
-            if str(err) != "No SNPs remain after filtering":
-                raise
-            keep = np.zeros(len(chunk.snpfile), dtype=bool)
-        keep_chunks.append(keep)
-    if not retained_snp_parts:
-        raise ValueError("No SNPs remain after filtering")
-
-    retained_snp = pd.concat(retained_snp_parts, ignore_index=True)
-    block_lengths = get_block_lengths(retained_snp, blgsize)
-    nstats, nblocks = len(combos), len(block_lengths)
-    block_estimates = np.full((nstats, nblocks), np.nan, dtype=float)
-    snp_counts = np.zeros((nstats, nblocks), dtype=float)
-
-    _log("Computing direct f4 (streaming pass 2/2)", verbose)
-    second_stream = iter_geno_to_afs(
-        pref,
-        pops=pops,
-        format=format,
-        adjust_pseudohaploid=adjust_pseudohaploid,
-        chunk_size=chunk_size,
-        verbose=verbose,
-    )
-    block_i = 0
-    block_remaining = int(block_lengths[0]) if nblocks else 0
-    block_parts: list[AfData] = []
-    singleton_warning = _SingletonWarningSummary("f4", apply_corr)
-
-    def finish_block(parts: list[AfData], index: int) -> None:
-        block_afdat = _concat_afdata(parts)
-        snpwt = None
-        if outpop is not None and outpop_scale:
-            outgroup_af = block_afdat.afs[outpop].to_numpy(float)
-            snpwt = 1 / (outgroup_af * (1 - outgroup_af))
-        block_stats = _f4_direct_blocks_from_afs(
-            block_afdat,
-            combos,
-            blgsize=float("inf"),
-            allsnps=allsnps,
-            poly_only=poly_only,
-            snpwt=snpwt,
-            apply_corr=apply_corr,
-            covariance=False,
-            verbose=False,
-            singleton_warning=singleton_warning,
-        )
-        block_estimates[:, index] = block_stats.blocks[:, 0]
-        snp_counts[:, index] = block_stats.snp_counts[:, 0]
-
-    for chunk_i, chunk in enumerate(second_stream):
-        keep = keep_chunks[chunk_i]
+def _retained_stream_blocks(chunks, keep_chunks, block_lengths):
+    lengths = iter(block_lengths)
+    remaining = next(lengths, 0)
+    parts = []
+    for chunk, keep in zip(chunks, keep_chunks, strict=True):
         if not np.any(keep):
             continue
-        kept_snp = chunk.snpfile.loc[keep].reset_index(drop=True)
-        kept_afs = chunk.afs.iloc[keep].copy()
-        kept_counts = chunk.counts.iloc[keep].copy()
-        kept_afs.index = kept_snp["SNP"]
-        kept_counts.index = kept_snp["SNP"]
+        afs = chunk.afs.to_numpy(float)[keep]
+        counts = chunk.counts.to_numpy(float)[keep]
         offset = 0
-        while offset < len(kept_snp):
-            take = min(block_remaining, len(kept_snp) - offset)
-            stop = offset + take
-            part_snp = kept_snp.iloc[offset:stop].reset_index(drop=True)
-            part_afs = kept_afs.iloc[offset:stop].copy()
-            part_counts = kept_counts.iloc[offset:stop].copy()
-            part_afs.index = part_snp["SNP"]
-            part_counts.index = part_snp["SNP"]
-            block_parts.append(AfData(part_afs, part_counts, part_snp))
-            block_remaining -= take
+        while offset < len(afs):
+            if remaining == 0:
+                raise RuntimeError("Streaming block assembly exceeded the retained SNP layout")
+            stop = offset + min(remaining, len(afs) - offset)
+            parts.append((afs[offset:stop], counts[offset:stop]))
+            remaining -= stop - offset
             offset = stop
-            if block_remaining == 0:
-                finish_block(block_parts, block_i)
-                block_i += 1
-                block_parts = []
-                if block_i < nblocks:
-                    block_remaining = int(block_lengths[block_i])
-    if block_parts or block_i != nblocks:
-        raise RuntimeError("Streaming f4 block assembly did not consume the retained SNP layout")
-    singleton_warning.warn(nblocks, stacklevel=3)
-
-    effective_lengths = np.nanmax(snp_counts, axis=0)
-    effective_lengths = np.where(effective_lengths > 0, effective_lengths, block_lengths).astype(float)
-    jacks = [_count_jackknife(block_estimates[i], snp_counts[i]) for i in range(nstats)]
-    est = np.asarray([jack.total for jack in jacks], float)
-    loo = np.asarray([jack.loo for jack in jacks], float)
-    influence = np.asarray([jack.influence for jack in jacks], float)
-    contributes = np.asarray([jack.contributes for jack in jacks], bool)
-    cov = _influence_covariance(influence, contributes) if covariance else None
-    rows = combos.drop(columns=["model"]) if "model" in combos and set(combos["model"]) == {1} else combos
-    stats = BlockStats(rows.reset_index(drop=True), block_estimates, effective_lengths, "f4", loo, est, cov)
-    if not covariance:
-        stats.variances = _influence_variances(influence, contributes)
-    stats.influence = influence
-    stats.contributes = contributes
-    stats.snp_counts = snp_counts
-    stats.nominal_block_lengths = np.asarray(block_lengths, float)
-    return stats
+            if remaining == 0:
+                if len(parts) == 1:
+                    yield parts[0]
+                else:
+                    yield tuple(np.concatenate(arrays) for arrays in zip(*parts))
+                parts = []
+                remaining = next(lengths, 0)
+    if remaining or parts:
+        raise RuntimeError("Streaming block assembly did not consume the retained SNP layout")
 
 
-def _f3_stats_from_geno_stream(
-    pref: str | Path,
-    popcombs: pd.DataFrame,
-    *,
-    blgsize: float,
-    maxmiss: float,
-    minmaf: float,
-    maxmaf: float,
-    minac2: bool | int,
-    outpop: str | None,
-    outpop_scale: bool,
-    transitions: bool,
-    transversions: bool,
-    auto_only: bool,
-    keepsnps,
-    allsnps: bool,
-    poly_only: bool,
-    apply_corr: bool,
-    outgroupmode: bool,
-    format: str | None,
-    adjust_pseudohaploid,
-    chunk_size: int,
-    verbose: bool,
-) -> BlockStats:
-    """Two-pass, bounded-memory direct f3 computation.
-
-    The first pass stores only a retained-SNP mask and metadata so block
-    boundaries remain identical to the materialized implementation. The
-    second pass computes one physical block at a time.
-    """
-    cols = ["pop1", "pop2", "pop3"]
+def _direct_stats_from_geno_stream(
+    pref, popcombs, *, blgsize, maxmiss, minmaf, maxmaf, minac2, outpop, outpop_scale,
+    transitions, transversions, auto_only, keepsnps, allsnps, poly_only, apply_corr,
+    format, adjust_pseudohaploid, chunk_size, verbose, covariance=True,
+    stat_name="f4", outgroupmode=False,
+):
+    is_f3 = stat_name == "f3"
+    cols = ["pop1", "pop2", "pop3"] if is_f3 else ["pop1", "pop2", "pop3", "pop4"]
     pops = list(dict.fromkeys(popcombs[cols].to_numpy().reshape(-1)))
     if outpop is not None and outpop not in pops:
         pops.append(outpop)
+    prepared = _prepare_allele_frequencies(pref, None, pops, format, adjust_pseudohaploid, verbose)
+    if keepsnps is not None:
+        keepsnps = set(keepsnps)
+    minac2_columns = None
+    if minac2 == 2 and keepsnps is None:
+        minac2_columns = np.zeros(len(prepared.popnames), dtype=bool)
+        for chunk in prepared.iter_chunks(chunk_size, False):
+            minac2_columns |= (chunk.counts.to_numpy(float) > 1).any(axis=0)
+        minac2 = False
 
-    keep_chunks: list[np.ndarray] = []
-    retained_snp_parts: list[pd.DataFrame] = []
-    target_has_two = {pop: False for pop in popcombs["pop1"].unique()}
-    first_stream = iter_geno_to_afs(
-        pref,
-        pops=pops,
-        format=format,
-        adjust_pseudohaploid=adjust_pseudohaploid,
-        chunk_size=chunk_size,
-        verbose=verbose,
-    )
+    keep_chunks = []
+    retained_snp_parts = []
+    target_has_two = dict.fromkeys(popcombs["pop1"].unique(), False) if is_f3 else {}
     _log("Filtering SNPs (streaming pass 1/2)", verbose)
-    for chunk in first_stream:
-        try:
-            filter_snp = chunk.snpfile.copy()
-            filter_snp["_stream_row"] = np.arange(len(filter_snp))
-            filtered = discard_from_aftable(
-                AfData(chunk.afs, chunk.counts, filter_snp),
-                maxmiss=maxmiss,
-                minmaf=minmaf,
-                maxmaf=maxmaf,
-                minac2=minac2,
-                outpop=outpop,
-                transitions=transitions,
-                transversions=transversions,
-                auto_only=auto_only,
-                keepsnps=keepsnps,
-                poly_only=False,
-            )
-            keep = np.zeros(len(chunk.snpfile), dtype=bool)
-            keep[filtered.snpfile["_stream_row"].to_numpy(int)] = True
-            retained_snp_parts.append(chunk.snpfile.loc[keep].reset_index(drop=True))
-        except ValueError as err:
-            if str(err) != "No SNPs remain after filtering":
-                raise
-            keep = np.zeros(len(chunk.snpfile), dtype=bool)
-        keep_chunks.append(keep)
-        for pop, already_usable in target_has_two.items():
-            if already_usable or not np.any(keep):
-                continue
-            af = chunk.afs[pop].to_numpy(float)
-            count = chunk.counts[pop].to_numpy(float)
-            target_has_two[pop] = bool(
-                np.any(keep & np.isfinite(af) & np.isfinite(count) & (count > 1))
-            )
-    if not retained_snp_parts:
-        raise ValueError("No SNPs remain after filtering")
-    _validate_f3_targets(
-        popcombs,
-        target_has_two,
-        apply_corr=apply_corr,
-        outgroupmode=outgroupmode,
-    )
-
-    retained_snp = pd.concat(retained_snp_parts, ignore_index=True)
-    block_lengths = get_block_lengths(retained_snp, blgsize)
-    nstats = len(popcombs)
-    nblocks = len(block_lengths)
-    numerator = np.full((nstats, nblocks), np.nan, dtype=float)
-    denominator = np.full_like(numerator, np.nan) if not outgroupmode else None
-    snp_counts = np.zeros((nstats, nblocks), dtype=float)
-
-    _log("Computing direct f3 (streaming pass 2/2)", verbose)
-    second_stream = iter_geno_to_afs(
-        pref,
-        pops=pops,
-        format=format,
-        adjust_pseudohaploid=adjust_pseudohaploid,
-        chunk_size=chunk_size,
-        verbose=verbose,
-    )
-    block_i = 0
-    block_remaining = int(block_lengths[0]) if nblocks else 0
-    block_parts: list[AfData] = []
-    singleton_warning = _SingletonWarningSummary("f3", apply_corr)
-
-    def finish_block(parts: list[AfData], index: int) -> None:
-        block_afdat = _concat_afdata(parts)
-        snpwt = None
-        if outpop is not None and outpop_scale:
-            outgroup_af = block_afdat.afs[outpop].to_numpy(float)
-            snpwt = 1 / (outgroup_af * (1 - outgroup_af))
-        block_stats = _f3_direct_blocks_from_afs(
-            block_afdat,
-            popcombs,
-            blgsize=float("inf"),
-            allsnps=allsnps,
-            poly_only=poly_only,
-            snpwt=snpwt,
-            apply_corr=apply_corr,
-            outgroupmode=outgroupmode,
-            verbose=False,
-            singleton_warning=singleton_warning,
+    for chunk in prepared.iter_chunks(chunk_size, verbose):
+        keep = _aftable_keep_mask(
+            chunk, maxmiss=maxmiss, minmaf=minmaf, maxmaf=maxmaf, minac2=minac2,
+            outpop=outpop, transitions=transitions, transversions=transversions,
+            auto_only=auto_only, keepsnps=keepsnps,
         )
-        snp_counts[:, index] = block_stats.snp_counts[:, 0]
-        if outgroupmode:
-            numerator[:, index] = block_stats.blocks[:, 0]
-        else:
-            numerator[:, index] = block_stats.ratio_num[:, 0]
-            denominator[:, index] = block_stats.ratio_den[:, 0]
-
-    for chunk_i, chunk in enumerate(second_stream):
-        keep = keep_chunks[chunk_i]
+        if minac2_columns is not None:
+            keep &= (chunk.counts.to_numpy(float)[:, minac2_columns] > 1).all(axis=1)
+        keep_chunks.append(keep)
         if not np.any(keep):
             continue
-        kept = AfData(
-            chunk.afs.iloc[keep].copy(),
-            chunk.counts.iloc[keep].copy(),
-            chunk.snpfile.loc[keep].reset_index(drop=True),
-        )
-        kept.afs.index = kept.snpfile["SNP"]
-        kept.counts.index = kept.snpfile["SNP"]
-        offset = 0
-        while offset < len(kept.snpfile):
-            take = min(block_remaining, len(kept.snpfile) - offset)
-            stop = offset + take
-            part_snp = kept.snpfile.iloc[offset:stop].reset_index(drop=True)
-            part_afs = kept.afs.iloc[offset:stop].copy()
-            part_counts = kept.counts.iloc[offset:stop].copy()
-            part_afs.index = part_snp["SNP"]
-            part_counts.index = part_snp["SNP"]
-            block_parts.append(AfData(part_afs, part_counts, part_snp))
-            block_remaining -= take
-            offset = stop
-            if block_remaining == 0:
-                finish_block(block_parts, block_i)
-                block_i += 1
-                block_parts = []
-                if block_i < nblocks:
-                    block_remaining = int(block_lengths[block_i])
-    if block_parts or block_i != nblocks:
-        raise RuntimeError("Streaming f3 block assembly did not consume the retained SNP layout")
-    singleton_warning.warn(nblocks, stacklevel=3)
+        retained_snp_parts.append(chunk.snpfile.loc[keep])
+        for pop, already_usable in target_has_two.items():
+            if not already_usable:
+                af, counts = chunk.afs[pop].to_numpy(float), chunk.counts[pop].to_numpy(float)
+                target_has_two[pop] = bool(
+                    np.any(keep & np.isfinite(af) & np.isfinite(counts) & (counts > 1))
+                )
+    if not retained_snp_parts:
+        raise ValueError("No SNPs remain after filtering")
+    if is_f3:
+        _validate_f3_targets(popcombs, target_has_two, apply_corr=apply_corr, outgroupmode=outgroupmode)
 
-    effective_lengths = np.nanmax(snp_counts, axis=0)
-    effective_lengths = np.where(effective_lengths > 0, effective_lengths, block_lengths).astype(float)
-    if outgroupmode:
-        jacks = [_count_jackknife(numerator[i], snp_counts[i]) for i in range(nstats)]
-        est = np.asarray([jack.total for jack in jacks], float)
-        loo = np.asarray([jack.loo for jack in jacks], float)
-        influence = np.asarray([jack.influence for jack in jacks], float)
-        contributes = np.asarray([jack.contributes for jack in jacks], bool)
-        cov = _influence_covariance(influence, contributes)
-        blocks = numerator
-    else:
-        blocks = np.full_like(numerator, np.nan)
-        np.divide(numerator, denominator, out=blocks, where=denominator != 0)
-        est, loo, _, cov = _ratio_block_jackknife(numerator, denominator, snp_counts)
-
-    stats = BlockStats(
-        rows=popcombs[cols].reset_index(drop=True),
-        blocks=blocks,
-        block_lengths=effective_lengths,
-        stat="f3",
-        loo=loo,
-        est=est,
-        cov=cov,
+    block_lengths = get_block_lengths(pd.concat(retained_snp_parts, ignore_index=True), blgsize)
+    normalize = is_f3 and not outgroupmode
+    plan = _DirectContrasts(
+        _f3_contrasts(popcombs) if is_f3 else popcombs, prepared.popnames,
+        allsnps=allsnps, poly_only=poly_only, apply_corr=apply_corr, normalize_by_target_het=normalize,
     )
-    stats.snp_counts = snp_counts
-    stats.nominal_block_lengths = np.asarray(block_lengths, float)
-    if not outgroupmode:
-        stats.ratio_num = numerator
-        stats.ratio_den = denominator
-    return stats
+    numerator = np.full((len(popcombs), len(block_lengths)), np.nan)
+    denominator = np.full_like(numerator, np.nan) if normalize else None
+    snp_counts = np.zeros_like(numerator)
+    singleton_warning = _SingletonWarningSummary(stat_name, apply_corr)
+    outpop_index = prepared.popnames.index(outpop) if outpop is not None and outpop_scale else None
+
+    _log(f"Computing direct {stat_name} (streaming pass 2/2)", verbose)
+    chunks = prepared.iter_chunks(chunk_size, verbose)
+    for b, (afs, counts) in enumerate(_retained_stream_blocks(chunks, keep_chunks, block_lengths)):
+        weights = None
+        if outpop_index is not None:
+            outgroup_af = afs[:, outpop_index]
+            weights = 1 / (outgroup_af * (1 - outgroup_af))
+        indices = plan.correction_pops
+        if indices.size:
+            singleton_warning.observe(
+                block_lengths[b:b + 1], (afs[:, indices], counts[:, indices]),
+                population_labels=(plan.correction_labels,),
+            )
+        numerator[:, b], block_den, snp_counts[:, b] = plan.compute_block(
+            afs, counts, weights, use_matmul=weights is None or np.isfinite(weights).all(),
+        )
+        if denominator is not None:
+            denominator[:, b] = block_den
+    singleton_warning.warn(len(block_lengths), stacklevel=3)
+
+    rows = popcombs[cols] if is_f3 else plan.rows
+    return _finalize_direct_blocks(
+        rows, stat_name, numerator, denominator, snp_counts, block_lengths, covariance,
+    )
 
 
 def f3_stats_from_geno(
@@ -2507,9 +2311,10 @@ def f3_stats_from_geno(
     if maxmiss is None:
         maxmiss = 1 if allsnps else 0
     if stream:
-        return _f3_stats_from_geno_stream(
+        return _direct_stats_from_geno_stream(
             pref,
             popcombs,
+            stat_name="f3",
             blgsize=blgsize,
             maxmiss=maxmiss,
             minmaf=minmaf,

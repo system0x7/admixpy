@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Sequence
 
 import numpy as np
@@ -107,11 +108,9 @@ def _cov_whitener(cov: np.ndarray, rcond: float) -> np.ndarray:
 
 def _weighted_rank_fit(
     mat: np.ndarray,
-    cov: np.ndarray,
+    covariance: _RankTestCovariance,
     rank: int,
-    rcond: float,
     max_nfev: int | None,
-    keep: np.ndarray | None = None,
 ) -> tuple[np.ndarray, bool, float]:
     if rank == 0:
         return np.zeros_like(mat), True, float("nan")
@@ -123,8 +122,7 @@ def _weighted_rank_fit(
     b0 = root[:, None] * vt[:rank, :]
     x0 = np.concatenate([a0.reshape(-1), b0.reshape(-1)])
     obs = mat.reshape(-1)
-    keep = np.isfinite(obs) if keep is None else keep
-    whitener = _cov_whitener(cov[np.ix_(keep, keep)], rcond)
+    keep, whitener = covariance.keep, covariance.whitener
 
     def unpack(x):
         split = nrow * rank
@@ -139,6 +137,37 @@ def _weighted_rank_fit(
     return unpack(res.x), bool(res.success), float(2 * res.cost)
 
 
+class _RankTestCovariance:
+    def __init__(self, mat, cov, diag, rcond):
+        self.cov = np.asarray(cov, float)
+        _validate_covariance_psd(self.cov, "qpWave")
+        if diag:
+            self.cov = self.cov + np.eye(self.cov.shape[0]) * diag
+        finite = np.isfinite(self.cov)
+        self.keep = np.isfinite(mat.reshape(-1)) & finite.all(axis=0) & finite.all(axis=1)
+        self.rcond = rcond
+
+    @cached_property
+    def masked(self):
+        return self.cov[np.ix_(self.keep, self.keep)]
+
+    @cached_property
+    def whitener(self):
+        return _cov_whitener(self.masked, self.rcond)
+
+    @cached_property
+    def inverse(self):
+        return linalg.pinv(self.masked, rtol=self.rcond)
+
+    def score(self, residual):
+        keep = self.keep & np.isfinite(residual)
+        kept = residual[keep]
+        inverse = self.inverse if np.array_equal(keep, self.keep) else linalg.pinv(
+            self.cov[np.ix_(keep, keep)], rtol=self.rcond,
+        )
+        return float(kept @ inverse @ kept), int(keep.sum())
+
+
 def qpwave_ranktest(
     qpw: QpWaveStats,
     rank: int,
@@ -147,23 +176,22 @@ def qpwave_ranktest(
     max_nfev: int | None = None,
 ) -> dict:
     mat = qpw.matrix
+    _validate_rank(mat, rank)
+    covariance = _RankTestCovariance(mat, qpw.cov, diag, rcond)
+    return _ranktest(mat, covariance, rank, max_nfev)
+
+
+def _validate_rank(mat, rank):
     if rank < 0:
         raise ValueError("rank must be non-negative")
     if rank >= min(mat.shape):
         raise ValueError("rank must be smaller than min(number of left contrasts, number of right contrasts)")
-    cov = np.asarray(qpw.cov, float)
-    _validate_covariance_psd(cov, "qpWave")
-    if diag:
-        cov = cov + np.eye(cov.shape[0]) * diag
-    resid0 = mat.reshape(-1)
-    keep = np.isfinite(resid0) & np.isfinite(cov).all(axis=0) & np.isfinite(cov).all(axis=1)
-    fitted, converged, opt_cost = _weighted_rank_fit(mat, cov, rank, rcond, max_nfev, keep)
-    resid = (mat - fitted).reshape(-1)
-    keep = np.isfinite(resid) & np.isfinite(cov).all(axis=0) & np.isfinite(cov).all(axis=1)
-    resid_keep = resid[keep]
-    cov_keep = cov[np.ix_(keep, keep)]
-    invcov = linalg.pinv(cov_keep, rtol=rcond)
-    chisq = float(resid_keep @ invcov @ resid_keep)
+
+
+def _ranktest(mat, covariance, rank, max_nfev):
+    fitted, converged, opt_cost = _weighted_rank_fit(mat, covariance, rank, max_nfev)
+    residual = mat - fitted
+    chisq, n_stats = covariance.score(residual.reshape(-1))
     dof = (mat.shape[0] - rank) * (mat.shape[1] - rank)
     return {
         "rank": rank,
@@ -171,8 +199,8 @@ def qpwave_ranktest(
         "chisq": chisq,
         "p": _chi2_sf(chisq, dof),
         "fitted": fitted,
-        "residual": mat - fitted,
-        "n_stats": int(keep.sum()),
+        "residual": residual,
+        "n_stats": n_stats,
         "converged": converged,
         "optimizer_cost": opt_cost,
     }
@@ -201,11 +229,17 @@ def qpwave(
         caller="qpWave",
         action="test ranks",
     )
-    max_rank = min(qpw.matrix.shape) - 1
+    mat = qpw.matrix
+    max_rank = min(mat.shape) - 1
     ranks = range(max_rank + 1) if ranks is None else ranks
     rows = []
+    covariance = None
     for rank in ranks:
-        res = qpwave_ranktest(qpw, int(rank), rcond=rcond, diag=diag, max_nfev=max_nfev)
+        rank = int(rank)
+        _validate_rank(mat, rank)
+        if covariance is None:
+            covariance = _RankTestCovariance(mat, qpw.cov, diag, rcond)
+        res = _ranktest(mat, covariance, rank, max_nfev)
         rows.append({k: res[k] for k in ("rank", "dof", "chisq", "p", "n_stats", "converged", "optimizer_cost")})
     return pd.DataFrame(rows)
 

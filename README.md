@@ -67,7 +67,34 @@ A model that is not rejected is not uniquely established as the historical model
 See [qpAdm and qpWave](REFERENCE.md#qpadm-and-qpwave) for rank tests, source
 subsets, rotating models, batching, and result fields.
 
+## SNP coverage and shared panels
+
+```python
+coverage = ap.snp_counts(prefix, pops=["Target", "SourceA", "SourceB", "Outgroup"])
+print(coverage.samples)      # Called/missing SNPs per individual
+print(coverage.populations)  # Population union coverage and >=2-allele sites
+print(coverage.shared)       # Intersection across the selected populations
+
+# Preview the common panel for an ordinary qpAdm model.
+preview = ap.snp_counts(
+    prefix,
+    pops=["Target", "SourceA", "SourceB", "Outgroup"],
+    analysis="qpadm",
+    allsnps=False,
+    leave_one_out=True,
+)
+print(preview.shared)         # Includes n_usable
+print(preview.leave_one_out)  # Sites recovered by excluding each population
+```
+
+Use the complete population list and matching filters from your analysis.
+`analysis="f2"` additionally applies the corrected F2 allele-count requirement.
+See [SNP counts](REFERENCE.md#snp-counts) for denominators and filtering details.
+
 ## PCA and projection
+
+You can fit PCA on modern references or higher-coverage ancient samples, then
+project other samples onto the fitted axes.
 
 ```python
 pca = ap.pca(

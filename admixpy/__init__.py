@@ -1,4 +1,4 @@
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 from .fstats import (
     BlockStats,
@@ -66,6 +66,7 @@ from .genotypes import (
     read_snp,
     tgeno_to_afs,
 )
+from .coverage import SNPCountsResult, snp_counts
 from .ratios import F4RatioResult, f4_ratio
 from .admixture_date import AdmixtureDateResult, admixture_date
 from .screening import ScreeningResult, screening
@@ -74,6 +75,8 @@ from .pca import PCAModel, PCAResult, pca, read_pca, write_pca
 __all__ = [
     "__version__",
     "AfData",
+    "SNPCountsResult",
+    "snp_counts",
     "AdmixtureDateResult",
     "BlockStats",
     "F2Blocks",

@@ -1,4 +1,5 @@
 import inspect
+from itertools import product
 import tempfile
 import unittest
 import warnings
@@ -48,6 +49,7 @@ from admixpy.genotypes import (
     discard_from_aftable,
     get_block_lengths,
     iter_geno_to_afs,
+    is_polymorphic,
 )
 
 
@@ -205,6 +207,27 @@ class DirectGenotypeDefaultsTests(unittest.TestCase):
     def test_streaming_chunk_default_is_250000(self):
         for func in (f3_stats_from_geno, f4_stats_from_geno, iter_geno_to_afs):
             self.assertEqual(inspect.signature(func).parameters["chunk_size"].default, 250_000)
+
+    def test_streaming_f3_minac2_uses_dataset_wide_counts(self):
+        combos = pd.DataFrame([["A", "B", "C"]], columns=["pop1", "pop2", "pop3"])
+        with tempfile.TemporaryDirectory() as tmp:
+            pref = Path(tmp) / "toy"
+            pref.with_suffix(".ind").write_text("a U A\nb U B\nc U C\nd U B\n")
+            pref.with_suffix(".snp").write_text("".join(
+                f"s{i} 1 {i / 10} {i + 1} A G\n" for i in range(4)
+            ))
+            pref.with_suffix(".geno").write_text("1029\n1209\n1022\n1200\n")
+            for keepsnps, expected_count in [(None, 2), ({"s0", "s1", "s2", "s3"}, 4)]:
+                kwargs = dict(minac2=2, keepsnps=keepsnps, verbose=False)
+                expected = f3_stats_from_geno(pref, combos, **kwargs)
+                self.assertEqual(expected.snp_counts.sum(), expected_count)
+                for chunk_size in (1, 2, 3, 4):
+                    with self.subTest(chunk_size=chunk_size, keepsnps=keepsnps):
+                        actual = f3_stats_from_geno(
+                            pref, combos, stream=True, chunk_size=chunk_size, **kwargs,
+                        )
+                        for field in ("est", "loo", "cov", "snp_counts", "ratio_num", "ratio_den"):
+                            np.testing.assert_allclose(getattr(actual, field), getattr(expected, field))
 
 
 class HudsonFstTests(unittest.TestCase):
@@ -380,6 +403,162 @@ class PairCountTests(unittest.TestCase):
             comparable["f2_blocks"].snp_counts,
             comparable["fst_blocks"].snp_counts,
         )
+
+
+class PolymorphicFilterTests(unittest.TestCase):
+    def test_equal_segregating_and_single_observed_population_are_polymorphic(self):
+        afs = pd.DataFrame({
+            "A": [0.5, 0.25, 0.0, 1.0, 0.0, 0.5, 0.0, np.nan],
+            "B": [0.5, 0.25, 0.0, 1.0, 1.0, np.nan, np.nan, np.nan],
+        })
+        np.testing.assert_array_equal(
+            is_polymorphic(afs),
+            [True, True, False, False, True, True, False, False],
+        )
+        np.testing.assert_array_equal(
+            is_polymorphic(pd.DataFrame({"A": [0.5, 0.0, 1.0]})),
+            [True, False, False],
+        )
+
+    def test_default_f2_filter_preserves_zero_expectation_for_unequal_small_samples(self):
+        # Enumerate all equally likely draws of six independent alleles with
+        # p=0.5: four in population A, two in B. True population F2 is zero.
+        # Equal intermediate frequencies have negative unbiased corrections;
+        # dropping them creates an artificial positive population distance.
+        draws = np.asarray(list(product([0.0, 1.0], repeat=6)))
+        afs = pd.DataFrame({"A": draws[:, :4].mean(axis=1),
+                            "B": draws[:, 4:].mean(axis=1)})
+        counts = pd.DataFrame({"A": np.full(len(draws), 4.0),
+                               "B": np.full(len(draws), 2.0)})
+        snps = pd.DataFrame({
+            "SNP": [f"s{i}" for i in range(len(draws))], "CHR": 1,
+            "cm": np.arange(len(draws)) * 0.01, "POS": np.arange(len(draws)) + 1,
+            "A1": "A", "A2": "G",
+        })
+        blocks = afs_to_f2_blocks(
+            AfData(afs, counts, snps), pops1=["A"], pops2=["B"], verbose=False,
+        )["f2_blocks"]
+        result = f2(blocks, "A", "B")
+        self.assertEqual(result.loc[0, "n"], 64)
+        self.assertAlmostEqual(result.loc[0, "est"], 0.0, places=14)
+        segregating = afs_to_f2_blocks(
+            AfData(afs, counts, snps), pops1=["A"], pops2=["B"],
+            poly_only=True, verbose=False,
+        )["f2_blocks"]
+        result_poly = f2(segregating, "A", "B")
+        self.assertEqual(result_poly.loc[0, "n"], 62)
+        self.assertAlmostEqual(result_poly.loc[0, "est"], 0.0, places=14)
+        filtered = discard_from_aftable(AfData(afs, counts, snps), poly_only=True)
+        self.assertEqual(len(filtered.afs), 62)
+
+
+class F2PanelTests(unittest.TestCase):
+    @staticmethod
+    def allele_data():
+        afs = pd.DataFrame({
+            "A": [.25, 0, .5, 0, .5, 1, .5],
+            "B": [.5, .5, np.nan, 0, .25, 1, .25],
+            "C": [.75, .75, .5, 0, 1, 1, np.nan],
+        })
+        counts = pd.DataFrame({"A": [2, 1, 2, 2, 2, 2, 2],
+                               "B": [2, 2, 0, 2, 2, 2, 2],
+                               "C": [2, 2, 2, 2, 1, 2, 0]})
+        snps = pd.DataFrame({"SNP": [f"s{i}" for i in range(7)], "CHR": 1,
+            "cm": np.arange(7)*.03, "POS": np.arange(7)+1, "A1": "A", "A2": "G"})
+        return AfData(afs, counts, snps)
+
+    def run_f2(self, **kwargs):
+        with patch("admixpy.fstats.anygeno_to_afs", return_value=self.allele_data()):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                return f2("unused_prefix", ["A", "B", "C"], verbose=False, **kwargs)
+
+    def test_poly_only_defaults_false_on_public_and_block_apis(self):
+        for func in (f2, f2_from_geno, afs_to_f2_blocks):
+            self.assertIs(inspect.signature(func).parameters["poly_only"].default, False)
+
+    def test_common_panel_intersects_correction_eligibility_without_minac2(self):
+        result = self.run_f2()
+        self.assertEqual(set(result.n), {3})
+        # The retained rows are s0 plus two fixed sites s3, s5.
+        # For A/B at s0: (.25-.5)^2 - .25*.75 - .5*.5 = -.375.
+        ab = result.loc[result.pop1.eq("A") & result.pop2.eq("B")].iloc[0]
+        self.assertAlmostEqual(ab.est, -.375 / 3)
+        pd.testing.assert_frame_equal(result, self.run_f2(minac2=True))
+
+    def test_allsnps_uses_each_pairs_available_correctable_sites(self):
+        result = self.run_f2(allsnps=True)
+        n = result.set_index(["pop1", "pop2"]).n
+        self.assertEqual(n["A", "B"], 5)
+        self.assertEqual(n["A", "C"], 4)
+        self.assertEqual(n["B", "C"], 4)
+        ab = result.loc[result.pop1.eq("A") & result.pop2.eq("B")].iloc[0]
+        # s0=-.375, s4=s6=-.375, s3=s5=0.
+        self.assertAlmostEqual(ab.est, -1.125 / 5)
+
+    def test_allsnps_honors_explicit_global_missingness_filter(self):
+        available = self.run_f2(allsnps=True)
+        strict = self.run_f2(allsnps=True, maxmiss=0)
+        ab = lambda frame: frame.loc[frame.pop1.eq("A") & frame.pop2.eq("B"), "n"].iloc[0]
+        self.assertEqual(ab(available), 5)
+        self.assertEqual(ab(strict), 4)
+
+    def test_uncorrected_common_panel_allows_one_observed_allele(self):
+        self.assertEqual(set(self.run_f2(apply_corr=False).n), {5})
+
+    def test_explicit_polymorphic_filter_drops_only_fixed_common_sites(self):
+        result = self.run_f2(poly_only=True)
+        self.assertEqual(set(result.n), {1})
+
+    def test_pair_specific_polymorphic_filter_does_not_depend_on_other_populations(self):
+        af = self.allele_data()
+        # A/B are fixed together at s0, while C is segregating. This must
+        # not make s0 eligible for the A/B polymorphic-only estimate.
+        af.afs.loc[0, ["A", "B"]] = 0.0
+        with patch("admixpy.fstats.anygeno_to_afs", return_value=af):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                result = f2("unused_prefix", ["A", "B", "C"], allsnps=True,
+                            poly_only=True, verbose=False)
+        ab = result.loc[result.pop1.eq("A") & result.pop2.eq("B")].iloc[0]
+        self.assertEqual(ab.n, 2)
+        self.assertAlmostEqual(ab.est, -.375)
+
+    def test_keepsnps_cannot_bypass_common_estimator_eligibility(self):
+        result = self.run_f2(keepsnps=["s0", "s1", "s2", "s3"])
+        self.assertEqual(set(result.n), {2})
+
+    def test_no_common_correctable_site_has_clear_error(self):
+        with self.assertRaisesRegex(ValueError, "two observed allele copies"):
+            self.run_f2(keepsnps=["s1", "s2", "s4", "s6"])
+
+    def test_cache_cannot_reconstruct_allsnps_panel(self):
+        blocks = afs_to_f2_blocks(self.allele_data(), verbose=False)["f2_blocks"]
+        with self.assertRaisesRegex(ValueError, "directly from genotype files"):
+            f2(blocks, allsnps=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "directly from genotype files"):
+                f2(tmp, allsnps=True)
+
+    def test_all_genotype_formats_share_panels_and_preserve_pair_specific_mode(self):
+        from test_admixture_date import write_eigenstrat, write_binary
+        geno = np.array([[0, 2, 0, 2, 0, 2], [0, np.nan, 0, 2, 0, 2],
+                         [0, 2, np.nan, np.nan, 0, 2], [0, 0, 0, 0, 0, 0],
+                         [0, 2, 0, 2, 2, np.nan], [2, 2, 2, 2, 2, 2],
+                         [0, 2, 0, 2, np.nan, np.nan]], float)
+        with tempfile.TemporaryDirectory() as tmp:
+            eigen = write_eigenstrat(tmp, geno, np.arange(7)*.03, np.ones(7, int),
+                                    populations=["A", "A", "B", "B", "C", "C"])
+            for pref in [eigen, *write_binary(tmp, eigen, geno)]:
+                with self.subTest(format=pref.name):
+                    common = f2(pref, ["A", "B", "C"], verbose=False)
+                    self.assertEqual(set(common.n), {3})
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        available = f2(pref, ["A", "B", "C"], allsnps=True, verbose=False)
+                    n = available.set_index(["pop1", "pop2"]).n
+                    self.assertEqual(n["A", "B"], 5)
+                    self.assertEqual(n["A", "C"], 4)
 
 
 class CacheTests(unittest.TestCase):
@@ -990,6 +1169,7 @@ class RawF4Tests(unittest.TestCase):
                 maxmiss=1,
                 remove_na=False,
                 adjust_pseudohaploid=False,
+                allsnps=True,
                 verbose=False,
             )
             cached = qpdstat(
@@ -1280,6 +1460,7 @@ class DirectF3Tests(unittest.TestCase):
                         maxmiss=1,
                         poly_only=False,
                         remove_na=True,
+                        allsnps=True,
                         verbose=False,
                     )
 

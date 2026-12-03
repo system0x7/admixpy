@@ -88,7 +88,7 @@ class ModelValidationTests(unittest.TestCase):
     def test_optional_popdrop_preserves_weights_and_rank_tests(self):
         cache = fitting_cache()
         full = f.qpadm(cache, "T", ["S1", "S2"], ["R0", "R1", "R2"], verbose=False)
-        with patch("admixpy.fstats.qpadm_popdrop", side_effect=AssertionError("unneeded subset fit")):
+        with patch("admixpy.qpadm._qpadm_popdrop", side_effect=AssertionError("unneeded subset fit")):
             lean = f.qpadm(cache, "T", sources=["S1", "S2"], right=["R0", "R1", "R2"],
                            left_base="T", popdrop=False, verbose=False)
         self.assertIsNone(lean.popdrop)
@@ -101,7 +101,7 @@ class ModelValidationTests(unittest.TestCase):
         cache = fitting_cache()
         models = pd.DataFrame([{"target": "T", "left": ["S1", "S2"], "right": ["R0", "R1", "R2"]}])
         expected = f.qpadm_multi(cache, models, full_results=True, verbose=False).result.iloc[0].rankdrop
-        with patch("admixpy.fstats.qpadm_popdrop", side_effect=AssertionError("unneeded subset fit")), \
+        with patch("admixpy.qpadm._qpadm_popdrop", side_effect=AssertionError("unneeded subset fit")), \
              patch("admixpy.fstats._weights_covariance", side_effect=AssertionError("unneeded weight covariance")):
             actual = f.qpadm_multi(cache, models, full_results=False, verbose=False)
         pd.testing.assert_frame_equal(actual[expected.columns], expected)
@@ -122,6 +122,36 @@ class ExactPopdropTests(unittest.TestCase):
         )
         return f.F4BlockCache(f.BlockStats(rows, None, np.ones(8), "f4",
                                           est=matrix.ravel(), cov=cov))
+
+    def test_full_model_fit_and_inverse_are_reused(self):
+        cache = self.cache()
+        sources = ["S1", "S2", "S3"]
+        right = ["R0", "R1", "R2", "R3"]
+        fudge = .03
+        iterations = 5
+        with (
+            patch("admixpy.fstats.qpadm_fit", wraps=f.qpadm_fit) as fit,
+            patch("admixpy.qpadm._qinv_from_cov", wraps=f._qinv_from_cov) as invert,
+        ):
+            actual = f.qpadm(
+                cache, "T", sources, right, fudge=fudge, fudge_twice=True,
+                iterations=iterations, getcov=False, verbose=False,
+            )
+        self.assertEqual(sum(call.args[0].shape == (3, 3) and call.args[2] == 2
+                             for call in fit.call_args_list), 1)
+        self.assertEqual(sum(call.args[0].shape == (9, 9) for call in invert.call_args_list), 1)
+
+        matrix = cache.stats.est.reshape(3, 3)
+        cov = cache.stats.cov
+        qinv = f._qinv_from_cov(cov, fudge, True)
+        pd.testing.assert_frame_equal(
+            actual.rankdrop, f.qpadm_rankdrop(matrix, qinv, fudge, iterations),
+        )
+        pd.testing.assert_frame_equal(
+            actual.popdrop, f.qpadm_popdrop(
+                matrix, np.zeros_like(qinv), sources, fudge, iterations, cov=cov, fudge_twice=True,
+            ),
+        )
 
     def test_every_subset_matches_independent_fit_including_regularization(self):
         cache = self.cache()
@@ -211,6 +241,36 @@ class ExactPopdropTests(unittest.TestCase):
 
 
 class OptimizationRegressionTests(unittest.TestCase):
+    def test_qpwave_reuses_covariance_factors_across_ranks(self):
+        from importlib import import_module
+
+        wave = import_module("admixpy.qpwave")
+        rng = np.random.default_rng(42)
+        matrix = rng.normal(size=(3, 3))
+        basis, _ = np.linalg.qr(rng.normal(size=(9, 9)))
+        left, right = list("ABCD"), list("EFGH")
+
+        for smallest in (0.0, 1e-12):
+            with self.subTest(smallest=smallest):
+                eigenvalues = np.r_[np.linspace(1.0, 2.0, 8), smallest]
+                cov = (basis * eigenvalues) @ basis.T
+                block_stats = f.BlockStats(
+                    pd.DataFrame(), None, None, "f4", est=matrix.ravel(), cov=cov,
+                )
+                qpw = f.QpWaveStats(block_stats, left, right, left[0], right[0], left[1:], right[1:])
+                expected = [wave.qpwave_ranktest(qpw, rank) for rank in range(3)]
+                with (
+                    patch.object(f, "qpwave_f4stats", return_value=qpw),
+                    patch.object(wave, "_validate_f4_inputs"),
+                    patch.object(wave, "_cov_whitener", wraps=wave._cov_whitener) as whitener,
+                    patch.object(wave.linalg, "pinv", wraps=wave.linalg.pinv) as pinv,
+                ):
+                    actual = wave.qpwave(None, left, right)
+                    self.assertEqual(whitener.call_count, 1)
+                    self.assertEqual(pinv.call_count, 1)
+                for key in ("chisq", "p", "optimizer_cost", "converged", "n_stats"):
+                    np.testing.assert_allclose(actual[key], [row[key] for row in expected])
+
     def test_streaming_fast_f4_matches_materialized_with_singletons(self):
         afdat = allele_data()
         afdat.counts = afdat.counts.clip(upper=1)
@@ -228,7 +288,10 @@ class OptimizationRegressionTests(unittest.TestCase):
                 with patch("admixpy.fstats.anygeno_to_afs", return_value=afdat):
                     expected = f.f4_stats_from_geno("unused", contrasts(), allsnps=allsnps,
                                                     minac2=2, verbose=False)
-                with patch("admixpy.fstats.iter_geno_to_afs", side_effect=chunks):
+                with patch("admixpy.fstats._prepare_allele_frequencies") as prepare:
+                    prepared = prepare.return_value
+                    prepared.popnames = list(afdat.afs.columns)
+                    prepared.iter_chunks.side_effect = chunks
                     actual = f.f4_stats_from_geno("unused", contrasts(), allsnps=allsnps,
                                                   minac2=2, stream=True, verbose=False)
                 for name in ("est", "cov", "blocks", "loo", "snp_counts"):

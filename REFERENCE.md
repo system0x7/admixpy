@@ -322,17 +322,37 @@ conversion (`anygeno_to_afs`, `eigenstrat_to_afs`, `plink_to_afs`,
 
 ## Missingness and resampling
 
-By default, `f2` excludes SNPs with identical allele frequencies in every
-loaded population, while `fst` retains them. This matches the ADMIXTOOLS
-default but means the two statistics can use different SNP sets. Use
-`poly_only=True` to both calls when they should be directly comparable.
+`f2` defaults to `poly_only=False`: fixed sites and equal intermediate
+frequencies are retained after the other filters. `poly_only=True` removes
+sites fixed for the same allele in every observed population, but retains
+segregating sites even when their frequencies are identical. Removing equal
+intermediate frequencies would drop negative finite-sample correction terms
+and can inflate F2, especially for small samples.
+
+For direct genotype F2, `allsnps=False` (default) uses one SNP intersection
+across every population requested in the call. With `apply_corr=True`, each
+population must have at least two observed allele copies at each retained
+SNP; `minac2=True` is not needed additionally to obtain equal panels/counts.
+One fully observed diploid individual supplies two allele copies; two
+pseudohaploid individuals also supply two. A single pseudohaploid observation
+cannot support corrected F2 at that site.
+
+`allsnps=True` instead uses the sites eligible for each population pair.
+By default, `maxmiss` resolves to 0 for `allsnps=False` and 1 for
+`allsnps=True`, matching direct f4. Explicit missingness, allele-count and
+other filters still restrict the available sites. A comparison of all pairs
+on the same panel must be batched in one `allsnps=False` call; separate calls
+can have different intersections. `get_f2` and `f2_from_geno` accept the same
+mode for genotype input. Precomputed blocks preserve the panel on which they
+were built; they cannot reconstruct a new SNP intersection or restore sites,
+and support only `allsnps=False`, as with the f3/f4 cache APIs.
 
 AdmixPy uses `resampling="pairwise_counts"` as default for data
 with missing genotypes: each population pair is weighted by the SNP
 observations actually available for that pair. Pairwise `f2` and `fst` result
 tables include `n`. Set `resampling="nominal_blocks"` to reproduce the older
 behavior in which every pair uses nominal block sizes. Direct-genotype f4 with
-`allsnps=True` already uses per-statistic counts on a common SNP intersection.
+`allsnps=True` uses each contrast's available-SNP intersection and counts.
 Direct-genotype f4 with `allsnps=False` uses the intersection shared by the
 requested model. Cached pairwise f3/f4 instead defines a pairwise-available
 estimator and cannot reconstruct either common intersection.
@@ -377,10 +397,10 @@ options. Cached input cannot recover SNPs already filtered out.
 | Option | Meaning |
 |---|---|
 | `blgsize` | Block span; default 0.05 in the genetic-position column. Values >=100 use physical positions in bp. |
-| `maxmiss` | Maximum fraction of loaded populations with no allele observations at a SNP. Direct f3/f4 may choose a default from `allsnps` and model scope. |
+| `maxmiss` | Maximum fraction of loaded populations with no allele observations at a SNP. Direct F2/f3/f4 choose a default from `allsnps` and model scope. |
 | `minmaf`, `maxmaf` | Minor-allele-frequency limits across loaded populations, weighted by allele counts. |
 | `minac2` | Require >=2 allele observations: `True` for all populations; `2` exempts populations never having two observations. |
-| `poly_only` | Restrict to SNPs with differing frequencies across loaded populations. Block constructors can apply this selectively by statistic name. |
+| `poly_only` | Retain segregating sites, including equal intermediate frequencies; exclude sites fixed for the same allele in all observed populations. Defaults to False for F2. Block constructors can apply this selectively by statistic name. |
 | `transitions`, `transversions` | Include each mutation class; both default to True. |
 | `auto_only` | Apply the existing numeric-chromosome autosome filter; this is separate from dating's `autosomes_only`. |
 | `keepsnps` | Explicit SNP-ID whitelist. In `discard_from_aftable`, this replaces the other SNP filters. |
@@ -903,7 +923,8 @@ obtain result objects by calling the analysis functions.
 #### f2
 
 ```python
-f2(data, pop1=None, pop2=None, *, unique_only=True, resampling='pairwise_counts', **kwargs)
+f2(data, pop1=None, pop2=None, *, unique_only=True, resampling='pairwise_counts',
+   allsnps=False, poly_only=False, **kwargs)
 ```
 
 Return pairwise f2 estimates and jackknife errors.
@@ -1434,10 +1455,11 @@ afs_to_f2_blocks(
     outpop=None,
     afprod=False,
     fst=False,
-    poly_only=('f2',),
+    poly_only=False,
     apply_corr=True,
     stats=None,
     verbose=True,
+    allsnps=False,
 )
 ```
 
@@ -1451,7 +1473,7 @@ f2_from_geno(
     inds=None,
     pops=None,
     blgsize=0.05,
-    maxmiss=0,
+    maxmiss=None,
     minmaf=0,
     maxmaf=0.5,
     pops2=None,
@@ -1463,7 +1485,7 @@ f2_from_geno(
     keepsnps=None,
     afprod=False,
     fst=False,
-    poly_only=('f2',),
+    poly_only=False,
     minac2=False,
     format=None,
     adjust_pseudohaploid=True,
@@ -1472,6 +1494,7 @@ f2_from_geno(
     remove_na=False,
     apply_corr=True,
     verbose=True,
+    allsnps=False,
 )
 ```
 
@@ -1641,6 +1664,7 @@ mats_to_f2arr(
     apply_corr=True,
     verbose=False,
     population_labels=None,
+    poly_only=False,
 )
 ```
 
@@ -1666,10 +1690,11 @@ Return matching-allele-product block means. The exposed apply_corr argument does
 #### mats_to_ctarr
 
 ```python
-mats_to_ctarr(afmat1, afmat2, block_lengths, verbose=False)
+mats_to_ctarr(afmat1, afmat2, block_lengths, verbose=False, poly_only=False)
 ```
 
-Return per-block finite-pair availability fractions.
+Return per-block finite-pair availability fractions, optionally restricted
+to sites segregating within each pair.
 
 #### est_to_loo
 
@@ -1898,3 +1923,70 @@ The admixture dating method is inspired by
 Chintalapati et al. (2022), DATES.
 
 AdmixPy is distributed under the [MIT license](LICENSE).
+
+
+## SNP counts
+
+```python
+snp_counts(
+    data, pops=None, *, iids=None, analysis=None, apply_corr=True,
+    allsnps=False, leave_one_out=False, format=None,
+    adjust_pseudohaploid=True, chunk_size=10_000, verbose=True,
+    maxmiss=None, minmaf=0, maxmaf=0.5, minac2=False, outpop=None,
+    outpop_scale=True, auto_only=True, poly_only=False, transitions=True,
+    transversions=True, keepsnps=None,
+) -> SNPCountsResult
+```
+
+Requires a genotype prefix in any supported format. Genotypes are decoded in
+bounded SNP chunks; full SNP-by-sample or SNP-by-population arrays are not
+retained. SNP and individual metadata are retained in memory. `pops` selects
+population labels and their output order. `iids` restricts individuals without
+relabeling them; with both selectors, their intersection is used. Missing labels,
+duplicate selected individual IDs, and populations left without individuals
+are errors. Without `pops`, population order follows the selected metadata.
+
+With `analysis=None`, the default `maxmiss=1` preserves sites regardless of
+population missingness. Analysis previews default to `maxmiss=0` and support
+only `allsnps=False`. Set `analysis="f2"` to require two observed allele copies
+in every population when `apply_corr=True`, or one observation when False.
+`analysis="f4"`, `"qpadm"`, `"qpwave"`, and `"screening"` require observed
+frequencies in every selected population. Supply the entire population panel
+needed by the analysis; batch model intersections may differ between models.
+The ordinary f4 preview assumes distinct populations, without repeated-population
+corrections. f3 and normalized-statistic previews are not supported.
+
+Filtering uses the same implementation as `discard_from_aftable`. `keepsnps`
+replaces ordinary filters, but estimator eligibility still applies to `n_usable`:
+common observations, corrected F2 allele counts, requested polymorphism, and
+finite outpopulation scaling weights. `poly_only` is applied at estimator stage
+in analysis mode and at panel-filter stage in coverage mode. Set `outpop_scale`
+to match the analysis. An `outpop` must be included among selected populations.
+Pseudohaploid detection follows the existing conversion helpers; a called site
+always counts once in individual coverage, regardless of inferred ploidy.
+`minac2=2` uses a preliminary pass to identify globally singleton populations,
+so results do not depend on chunk size.
+
+| Result field | Contents |
+|---|---|
+| `samples` | `iid`, `population`, `n_called`, `n_missing`, `call_rate`. |
+| `populations` | `population`, `n_samples`, `n_observed`, `n_ge2_alleles`, `call_rate`. Observed SNPs are the union across a population's selected samples. |
+| `shared` | One row: `n_panel`, `n_shared_observed`, `n_shared_ge2_alleles`; analysis previews also include `n_usable`. |
+| `leave_one_out` | `population`, `n_panel`, `n_shared_without`, `n_gained`; empty unless requested. |
+| `settings` | Version, selected IDs/populations, detected format, filters, and analysis options. |
+
+Coverage tables count sites surviving panel filters. Every call rate uses
+`shared.n_panel` as its denominator; this is the filtered panel size, before
+estimator eligibility. Counts measure SNP sites, not allele copies, LD-adjusted
+effective sample sizes, or numbers of usable jackknife blocks. Empty panels
+return zero counts and NaN rates rather than raising; an empty shared
+intersection can coexist with nonzero individual and population counts.
+
+Leave-one-out diagnostics exclude one population and rerun population-dependent
+filters, including missingness, MAF, and polymorphism. `n_shared_without` counts
+shared observed sites in coverage mode and usable sites in analysis mode;
+`n_gained` subtracts the corresponding full-panel count. Gains may be negative
+when removing a population changes frequency-based filtering. A population used
+as `outpop` is mandatory for filtering and is not excluded. Single-population
+selections have an empty leave-one-out table. Removing a population is a coverage
+diagnostic; it does not establish that the resulting ancestry model is valid.

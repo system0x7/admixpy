@@ -184,10 +184,17 @@ def qpadm_fit(xmat: np.ndarray, qinv: np.ndarray, rank: int, fudge: float = 0.00
 
 
 def qpadm_rankdrop(xmat: np.ndarray, qinv: np.ndarray, fudge: float = 0.0001, iterations: int = 20) -> pd.DataFrame:
+    return _qpadm_rankdrop(xmat, qinv, fudge, iterations)
+
+
+def _qpadm_rankdrop(xmat, qinv, fudge, iterations, *, full_fit=None):
     max_rank = xmat.shape[0] - 1
     rows = []
     for rank in range(max_rank, -1, -1):
-        fit = _fstats.qpadm_fit(xmat, qinv, rank, fudge=fudge, iterations=iterations)
+        if rank == max_rank and full_fit is not None:
+            fit = full_fit
+        else:
+            fit = _fstats.qpadm_fit(xmat, qinv, rank, fudge=fudge, iterations=iterations)
         rows.append({k: fit[k] for k in ("f4rank", "dof", "chisq", "p")})
     out = pd.DataFrame(rows)
     out["dofdiff"] = out["dof"].shift(-1) - out["dof"]
@@ -213,6 +220,10 @@ def qpadm_popdrop(
     covariance for both models. If only ``qinv`` is supplied, its inverse is
     treated as an already regularized covariance and is not regularized again.
     """
+    return _qpadm_popdrop(xmat, qinv, sources, fudge, iterations, cov=cov, fudge_twice=fudge_twice)
+
+
+def _qpadm_popdrop(xmat, qinv, sources, fudge, iterations, *, cov, fudge_twice, full_fit=None):
     xmat, qinv = np.asarray(xmat, float), np.asarray(qinv, float)
     sources = list(sources)
     nsrc = len(sources)
@@ -234,8 +245,9 @@ def qpadm_popdrop(
         cov = np.asarray(cov, float)
         if cov.shape != expected_shape:
             raise ValueError(f"qpadm_popdrop expected cov shape {expected_shape}, received {cov.shape}")
-        # Raw covariance is authoritative, including its regularization.
-        qinv = _qinv_from_cov(cov, fudge, fudge_twice)
+        # The full qpAdm call supplies a fit and inverse from this covariance.
+        if full_fit is None:
+            qinv = _qinv_from_cov(cov, fudge, fudge_twice)
         common_cov = _regularize_covariance(cov, fudge, fudge_twice)
     ncol = xmat.shape[1]
     rows = []
@@ -245,14 +257,17 @@ def qpadm_popdrop(
             keep = list(keep_tuple)
             flat = np.concatenate([np.arange(i * ncol, (i + 1) * ncol) for i in keep])
             submat = xmat[keep, :]
-            if nkeep == nsrc:
-                subqinv = qinv
-            elif cov is None:
-                subqinv = _qinv_from_cov(common_cov[np.ix_(flat, flat)], fudge=0)
+            rank = nkeep - 1
+            if nkeep == nsrc and full_fit is not None:
+                fit = full_fit
             else:
-                subqinv = _qinv_from_cov(cov[np.ix_(flat, flat)], fudge, fudge_twice)
-            rank = len(keep) - 1
-            fit = _fstats.qpadm_fit(submat, subqinv, rank, fudge=fudge, iterations=iterations)
+                if nkeep == nsrc:
+                    subqinv = qinv
+                elif cov is None:
+                    subqinv = _qinv_from_cov(common_cov[np.ix_(flat, flat)], fudge=0)
+                else:
+                    subqinv = _qinv_from_cov(cov[np.ix_(flat, flat)], fudge, fudge_twice)
+                fit = _fstats.qpadm_fit(submat, subqinv, rank, fudge=fudge, iterations=iterations)
             weights = np.full(nsrc, np.nan)
             weights[keep] = fit["weights"]
             pat = "".join("0" if i in keep else "1" for i in range(nsrc))
@@ -482,10 +497,10 @@ def qpadm(
     se = np.sqrt(np.diag(wcov)) if wcov.ndim == 2 and wcov.shape[0] == len(sources) else np.full(len(sources), np.nan)
     weights = pd.DataFrame({"target": target, "left": sources, "weight": fit["weights"], "se": se})
     weights["z"] = weights["weight"] / weights["se"]
-    rankdrop = qpadm_rankdrop(xmat, qinv, fudge=fudge, iterations=iterations)
-    popdrop_result = _fstats.qpadm_popdrop(
-        xmat, qinv, sources, fudge=fudge, iterations=iterations,
-        cov=qpw.cov, fudge_twice=fudge_twice,
+    rankdrop = _qpadm_rankdrop(xmat, qinv, fudge, iterations, full_fit=fit)
+    popdrop_result = _qpadm_popdrop(
+        xmat, qinv, sources, fudge, iterations,
+        cov=qpw.cov, fudge_twice=fudge_twice, full_fit=fit,
     ) if popdrop else None
     f4 = None
     qpw_out = qpw if return_stats else None

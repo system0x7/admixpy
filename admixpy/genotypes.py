@@ -229,7 +229,7 @@ class _GenotypeInput:
             yield start, self.read(start + 1, stop, sample_indices)
 
 
-def _open_genotypes(data, format=None):
+def _open_genotypes(data, format=None, *, validate_format=True):
     """Resolve a prefix using the same format precedence as the AF readers."""
     if not isinstance(data, (str, Path)) or Path(data).is_dir():
         raise ValueError("Individual genotypes require a dataset prefix")
@@ -245,7 +245,9 @@ def _open_genotypes(data, format=None):
             _read_table(pref + ".fam", ["population", "iid", "p1", "p2", "sex", "pheno"]),
             read_snp(pref + ".bim", plink=True), Path(pref + ".bed"), "plink")
     ind, snp = read_ind(pref + ".ind"), read_snp(pref + ".snp")
-    path = _tgeno_path(pref)
+    path = Path(pref + ".geno") if format in {"eigenstrat", "packedancestrymap"} else _tgeno_path(pref)
+    if format is not None and not validate_format:
+        return _GenotypeInput(ind, snp, path, format)
     # Explicit TGENO also supports legacy headerless individual-major files.
     detected = ("tgeno" if format == "tgeno" and _parse_geno_header_with_kind(path) is None
                 else detect_geno_format(path, nind=len(ind), nsnp=len(snp)))
@@ -416,36 +418,9 @@ def eigenstrat_to_afs(
     chunk_size: int = 10_000,
     verbose: bool = True,
 ) -> AfData:
-    pref = str(pref)
-    ind = read_ind(pref + ".ind")
-    snp = read_snp(pref + ".snp")
-    indvec, popnames = _match_samples(ind.iid, ind.population, inds, pops)
-    keep_inds = np.where(indvec >= 0)[0]
-    indvec_sub = indvec[keep_inds]
-    nsnp = len(snp)
-    _log(f"Reading EIGENSTRAT data: {nsnp} SNPs, {len(ind)} samples, {len(keep_inds)} selected samples, {len(popnames)} populations", verbose)
-    ntest = _ntest(adjust_pseudohaploid, nsnp)
-    if adjust_pseudohaploid:
-        _log(f"Detecting pseudohaploid samples from first {ntest} SNPs", verbose)
-        test_geno = _read_eigenstrat_geno(pref + ".geno", len(ind), 1, ntest, sample_indices=keep_inds)
-    else:
-        test_geno = np.empty((0, len(keep_inds)), dtype=float)
-    ploidy = _detect_pseudohaploid(test_geno, indvec_sub, adjust_pseudohaploid) if adjust_pseudohaploid else np.full(len(indvec_sub), 2.0)
-    afs = np.full((nsnp, len(popnames)), np.nan, dtype=float)
-    counts = np.zeros((nsnp, len(popnames)), dtype=float)
-    nchunks = math.ceil(nsnp / chunk_size) if nsnp else 0
-    for chunk_i, start in enumerate(range(1, nsnp + 1, chunk_size), start=1):
-        stop = min(start + chunk_size - 1, nsnp)
-        _log_chunk("EIGENSTRAT", chunk_i, nchunks, start, stop, verbose)
-        geno = _read_eigenstrat_geno(pref + ".geno", len(ind), start, stop, sample_indices=keep_inds)
-        a, c = _geno_to_af_arrays(geno, indvec_sub, popnames, ploidy)
-        afs[start - 1:stop, :] = a
-        counts[start - 1:stop, :] = c
-    return AfData(
-        pd.DataFrame(afs, index=snp.SNP, columns=popnames),
-        pd.DataFrame(counts, index=snp.SNP, columns=popnames),
-        snp,
-    )
+    return _prepare_allele_frequencies(
+        pref, inds, pops, "eigenstrat", adjust_pseudohaploid, verbose, validate_format=False,
+    ).materialize(chunk_size, verbose)
 
 
 def _decode_packed_ancestrymap(raw: bytes, nind: int) -> np.ndarray:
@@ -453,6 +428,11 @@ def _decode_packed_ancestrymap(raw: bytes, nind: int) -> np.ndarray:
     out = vals.astype(float)
     out[out == 3] = np.nan
     return out
+
+
+def _decode_selected_samples(raw, sample_indices, lut):
+    byte_indices, offsets = np.divmod(sample_indices, 4)
+    return lut[raw[:, byte_indices], offsets]
 
 
 def _read_packed_geno(
@@ -475,9 +455,7 @@ def _read_packed_geno(
         decoded = _PACKED_ANCESTRYMAP_LUT[raw].reshape(-1, bytes_per_snp * 4)[:, :nind]
     else:
         sample_indices = np.asarray(sample_indices, dtype=np.int64)
-        byte_indices = sample_indices // 4
-        offsets = sample_indices % 4
-        decoded = _PACKED_ANCESTRYMAP_LUT[raw[:, byte_indices]][:, np.arange(len(sample_indices)), offsets]
+        decoded = _decode_selected_samples(raw, sample_indices, _PACKED_ANCESTRYMAP_LUT)
     out = decoded.astype(float)
     out[out == 3] = np.nan
     return out
@@ -527,33 +505,9 @@ def read_packedancestrymap(pref: str | Path, inds=None, pops=None, first: int = 
 
 
 def packedancestrymap_to_afs(pref: str | Path, inds=None, pops=None, adjust_pseudohaploid=True, chunk_size: int = 10_000, verbose: bool = True) -> AfData:
-    pref = str(pref)
-    ind = read_ind(pref + ".ind")
-    snp = read_snp(pref + ".snp")
-    indvec, popnames = _match_samples(ind.iid, ind.population, inds, pops)
-    keep_inds = np.where(indvec >= 0)[0]
-    indvec_sub = indvec[keep_inds]
-    _log(f"Reading packed AncestryMap data: {len(snp)} SNPs, {len(ind)} samples, {len(keep_inds)} selected samples, {len(popnames)} populations", verbose)
-    ntest = _ntest(adjust_pseudohaploid, len(snp))
-    if adjust_pseudohaploid:
-        _log(f"Detecting pseudohaploid samples from first {ntest} SNPs", verbose)
-    test_geno = _read_packed_geno(pref + ".geno", len(snp), len(ind), 1, ntest, keep_inds) if adjust_pseudohaploid else np.empty((0, len(keep_inds)))
-    ploidy = _detect_pseudohaploid(test_geno, indvec_sub, adjust_pseudohaploid) if adjust_pseudohaploid else np.full(len(indvec_sub), 2.0)
-    afs = np.full((len(snp), len(popnames)), np.nan, dtype=float)
-    counts = np.zeros((len(snp), len(popnames)), dtype=float)
-    nchunks = math.ceil(len(snp) / chunk_size)
-    for chunk_i, start in enumerate(range(1, len(snp) + 1, chunk_size), start=1):
-        stop = min(start + chunk_size - 1, len(snp))
-        _log_chunk("packed AncestryMap", chunk_i, nchunks, start, stop, verbose)
-        geno = _read_packed_geno(pref + ".geno", len(snp), len(ind), start, stop, keep_inds)
-        a, c = _geno_to_af_arrays(geno, indvec_sub, popnames, ploidy)
-        afs[start - 1:stop, :] = a
-        counts[start - 1:stop, :] = c
-    return AfData(
-        pd.DataFrame(afs, index=snp.SNP, columns=popnames),
-        pd.DataFrame(counts, index=snp.SNP, columns=popnames),
-        snp,
-    )
+    return _prepare_allele_frequencies(
+        pref, inds, pops, "packedancestrymap", adjust_pseudohaploid, verbose, validate_format=False,
+    ).materialize(chunk_size, verbose)
 
 
 def tgeno_to_afs(
@@ -565,60 +519,44 @@ def tgeno_to_afs(
     verbose: bool = True,
     chunked: bool = False,
 ) -> AfData:
-    pref = str(pref)
-    geno_path = _tgeno_path(pref)
-    ind = read_ind(pref + ".ind")
-    snp = read_snp(pref + ".snp")
-    indvec, popnames = _match_samples(ind.iid, ind.population, inds, pops)
-    keep_inds = np.where(indvec >= 0)[0]
-    indvec_sub = indvec[keep_inds]
-    nsnp = len(snp)
-    npop = len(popnames)
-    _log(f"Reading TGENO data: {nsnp} SNPs, {len(ind)} samples, {len(keep_inds)} selected samples, {npop} populations", verbose)
-    ntest = _ntest(adjust_pseudohaploid, nsnp)
-    if adjust_pseudohaploid and ntest > 0:
-        _log(f"Detecting pseudohaploid samples from first {ntest} SNPs", verbose)
-        test_geno = _read_tgeno(geno_path, nsnp, len(ind), 1, ntest, keep_inds)
-        ploidy = _detect_pseudohaploid(test_geno, indvec_sub, adjust_pseudohaploid)
-    else:
-        ploidy = np.full(len(indvec_sub), 2.0)
-
-    counts = np.zeros((nsnp, npop), dtype=float)
+    prepared = _prepare_allele_frequencies(
+        pref, inds, pops, "tgeno", adjust_pseudohaploid, verbose, validate_format=False,
+    )
     if chunked:
-        afs = np.full((nsnp, npop), np.nan, dtype=float)
-        nchunks = math.ceil(nsnp / chunk_size) if nsnp else 0
-        for chunk_i, start in enumerate(range(1, nsnp + 1, chunk_size), start=1):
-            stop = min(start + chunk_size - 1, nsnp)
-            _log_chunk("TGENO", chunk_i, nchunks, start, stop, verbose)
-            geno = _read_tgeno(geno_path, nsnp, len(ind), start, stop, keep_inds)
-            a, c = _geno_to_af_arrays(geno, indvec_sub, popnames, ploidy)
-            afs[start - 1:stop, :] = a
-            counts[start - 1:stop, :] = c
-    else:
-        header_len, bytes_per_ind = _tgeno_layout(geno_path, nsnp, len(ind))
-        alt_sum = np.zeros((nsnp, npop), dtype=float)
-        nkept = len(keep_inds)
-        log_step = max(1, nkept // 20)
-        with open(geno_path, "rb") as fh:
-            for col, sample_i in enumerate(keep_inds):
-                if verbose and (col == 0 or col == nkept - 1 or (col + 1) % log_step == 0):
-                    end = "\n" if col == nkept - 1 else ""
-                    print(f"\rReading TGENO sample {col + 1}/{nkept}      ", end=end, flush=True)
-                fh.seek(header_len + int(sample_i) * bytes_per_ind)
-                raw = np.frombuffer(fh.read(bytes_per_ind), dtype=np.uint8)
-                vals = _PACKED_ANCESTRYMAP_LUT[raw].reshape(-1)[:nsnp].astype(float)
-                vals[vals == 3] = np.nan
-                p = ploidy[col]
-                pop_i = indvec_sub[col]
-                present = np.isfinite(vals)
-                counts[:, pop_i] += present.astype(float) * p
-                alt_sum[:, pop_i] += np.where(present, vals / (3.0 - p), 0.0)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            afs = alt_sum / counts
-        afs[counts == 0] = np.nan
+        return prepared.materialize(chunk_size, verbose)
+    return _materialize_sample_major_tgeno(prepared, verbose)
+
+
+def _materialize_sample_major_tgeno(prepared, verbose):
+    dataset = prepared.dataset
+    snp, geno_path = dataset.snp, dataset.path
+    nsnp, npop = len(snp), len(prepared.popnames)
+    keep_inds, indvec_sub, ploidy = prepared.indices, prepared.population_indices, prepared.ploidy
+    counts = np.zeros((nsnp, npop), dtype=float)
+    header_len, bytes_per_ind = _tgeno_layout(geno_path, nsnp, len(dataset.ind))
+    alt_sum = np.zeros((nsnp, npop), dtype=float)
+    nkept = len(keep_inds)
+    log_step = max(1, nkept // 20)
+    with open(geno_path, "rb") as fh:
+        for col, sample_i in enumerate(keep_inds):
+            if verbose and (col == 0 or col == nkept - 1 or (col + 1) % log_step == 0):
+                end = "\n" if col == nkept - 1 else ""
+                print(f"\rReading TGENO sample {col + 1}/{nkept}      ", end=end, flush=True)
+            fh.seek(header_len + int(sample_i) * bytes_per_ind)
+            raw = np.frombuffer(fh.read(bytes_per_ind), dtype=np.uint8)
+            vals = _PACKED_ANCESTRYMAP_LUT[raw].reshape(-1)[:nsnp].astype(float)
+            vals[vals == 3] = np.nan
+            p = ploidy[col]
+            pop_i = indvec_sub[col]
+            present = np.isfinite(vals)
+            counts[:, pop_i] += present.astype(float) * p
+            alt_sum[:, pop_i] += np.where(present, vals / (3.0 - p), 0.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        afs = alt_sum / counts
+    afs[counts == 0] = np.nan
     return AfData(
-        pd.DataFrame(afs, index=snp.SNP, columns=popnames),
-        pd.DataFrame(counts, index=snp.SNP, columns=popnames),
+        pd.DataFrame(afs, index=snp.SNP, columns=prepared.popnames),
+        pd.DataFrame(counts, index=snp.SNP, columns=prepared.popnames),
         snp,
     )
 
@@ -644,9 +582,7 @@ def _read_plink_bed(
         decoded = _PLINK_LUT[raw].reshape(-1, bytes_per_snp * 4)[:, :nind]
     else:
         sample_indices = np.asarray(sample_indices, dtype=np.int64)
-        byte_indices = sample_indices // 4
-        offsets = sample_indices % 4
-        decoded = _PLINK_LUT[raw[:, byte_indices]][:, np.arange(len(sample_indices)), offsets]
+        decoded = _decode_selected_samples(raw, sample_indices, _PLINK_LUT)
     out = decoded.astype(float)
     out[out == 3] = np.nan
     return out
@@ -663,33 +599,9 @@ def read_plink(pref: str | Path, inds=None, pops=None) -> dict:
 
 
 def plink_to_afs(pref: str | Path, inds=None, pops=None, adjust_pseudohaploid=True, chunk_size: int = 10_000, verbose: bool = True) -> AfData:
-    pref = str(pref)
-    fam = _read_table(pref + ".fam", ["population", "iid", "p1", "p2", "sex", "pheno"])
-    bim = read_snp(pref + ".bim", plink=True)
-    indvec, popnames = _match_samples(fam.iid, fam.population, inds, pops)
-    keep_inds = np.where(indvec >= 0)[0]
-    indvec_sub = indvec[keep_inds]
-    _log(f"Reading PLINK data: {len(bim)} SNPs, {len(fam)} samples, {len(keep_inds)} selected samples, {len(popnames)} populations", verbose)
-    ntest = _ntest(adjust_pseudohaploid, len(bim))
-    if adjust_pseudohaploid:
-        _log(f"Detecting pseudohaploid samples from first {ntest} SNPs", verbose)
-    test_geno = _read_plink_bed(pref + ".bed", len(bim), len(fam), 1, ntest, keep_inds) if adjust_pseudohaploid else np.empty((0, len(keep_inds)))
-    ploidy = _detect_pseudohaploid(test_geno, indvec_sub, adjust_pseudohaploid) if adjust_pseudohaploid else np.full(len(indvec_sub), 2.0)
-    afs = np.full((len(bim), len(popnames)), np.nan, dtype=float)
-    counts = np.zeros((len(bim), len(popnames)), dtype=float)
-    nchunks = math.ceil(len(bim) / chunk_size)
-    for chunk_i, start in enumerate(range(1, len(bim) + 1, chunk_size), start=1):
-        stop = min(start + chunk_size - 1, len(bim))
-        _log_chunk("PLINK", chunk_i, nchunks, start, stop, verbose)
-        geno = _read_plink_bed(pref + ".bed", len(bim), len(fam), start, stop, keep_inds)
-        a, c = _geno_to_af_arrays(geno, indvec_sub, popnames, ploidy)
-        afs[start - 1:stop, :] = a
-        counts[start - 1:stop, :] = c
-    return AfData(
-        pd.DataFrame(afs, index=bim.SNP, columns=popnames),
-        pd.DataFrame(counts, index=bim.SNP, columns=popnames),
-        bim,
-    )
+    return _prepare_allele_frequencies(
+        pref, inds, pops, "plink", adjust_pseudohaploid, verbose, validate_format=False,
+    ).materialize(chunk_size, verbose)
 
 
 def anygeno_to_afs(
@@ -702,32 +614,75 @@ def anygeno_to_afs(
     verbose: bool = True,
     tgeno_chunked: bool = False,
 ) -> AfData:
-    pref = str(pref)
-    if format is None:
-        if all(Path(pref + ext).exists() for ext in (".bed", ".bim", ".fam")):
-            format = "plink"
-        elif all(Path(pref + ext).exists() for ext in (".geno", ".snp", ".ind")):
-            ind = read_ind(pref + ".ind")
-            snp = read_snp(pref + ".snp")
-            format = detect_geno_format(pref + ".geno", nind=len(ind), nsnp=len(snp))
-        elif Path(pref + ".tgeno").exists() and all(Path(pref + ext).exists() for ext in (".snp", ".ind")):
-            ind = read_ind(pref + ".ind")
-            snp = read_snp(pref + ".snp")
-            format = detect_geno_format(pref + ".tgeno", nind=len(ind), nsnp=len(snp))
-            if format != "tgeno":
-                raise ValueError(f"{pref}.tgeno is not a valid TGENO file")
-        else:
-            raise FileNotFoundError("Genotype files not found")
-    format = format.lower()
-    if format == "plink":
-        return plink_to_afs(pref, inds, pops, adjust_pseudohaploid, chunk_size=chunk_size, verbose=verbose)
-    if format == "packedancestrymap":
-        return packedancestrymap_to_afs(pref, inds, pops, adjust_pseudohaploid, chunk_size=chunk_size, verbose=verbose)
-    if format == "tgeno":
-        return tgeno_to_afs(pref, inds, pops, adjust_pseudohaploid, chunk_size=chunk_size, verbose=verbose, chunked=tgeno_chunked)
-    if format == "eigenstrat":
-        return eigenstrat_to_afs(pref, inds, pops, adjust_pseudohaploid, chunk_size=chunk_size, verbose=verbose)
-    raise ValueError("format must be 'plink', 'eigenstrat', 'packedancestrymap', or 'tgeno'")
+    prepared = _prepare_allele_frequencies(
+        pref, inds, pops, format, adjust_pseudohaploid, verbose, validate_format=False,
+    )
+    if prepared.dataset.format == "tgeno" and not tgeno_chunked:
+        return _materialize_sample_major_tgeno(prepared, verbose)
+    return prepared.materialize(chunk_size, verbose)
+
+
+@dataclass
+class _AlleleFrequencyInput:
+    dataset: _GenotypeInput
+    indices: np.ndarray
+    population_indices: np.ndarray
+    popnames: Sequence[str]
+    ploidy: np.ndarray
+
+    def _arrays(self, chunk_size, verbose):
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        nsnp = len(self.dataset.snp)
+        label = self.dataset.format
+        nchunks = math.ceil(nsnp / chunk_size)
+        for i, (start, geno) in enumerate(self.dataset.iter_chunks(self.indices, chunk_size), 1):
+            _log_chunk(label, i, nchunks, start + 1, start + len(geno), verbose)
+            afs, counts = _geno_to_af_arrays(geno, self.population_indices, self.popnames, self.ploidy)
+            yield start, afs, counts
+
+    def _as_afdata(self, afs, counts, snp):
+        return AfData(
+            pd.DataFrame(afs, index=snp.SNP, columns=self.popnames),
+            pd.DataFrame(counts, index=snp.SNP, columns=self.popnames),
+            snp,
+        )
+
+    def materialize(self, chunk_size, verbose):
+        afs = np.empty((len(self.dataset.snp), len(self.popnames)))
+        counts = np.empty_like(afs)
+        for start, chunk_afs, chunk_counts in self._arrays(chunk_size, verbose):
+            rows = slice(start, start + len(chunk_afs))
+            afs[rows], counts[rows] = chunk_afs, chunk_counts
+        return self._as_afdata(afs, counts, self.dataset.snp)
+
+    def iter_chunks(self, chunk_size, verbose):
+        for start, afs, counts in self._arrays(chunk_size, verbose):
+            snp = self.dataset.snp.iloc[start:start + len(afs)].reset_index(drop=True)
+            yield self._as_afdata(afs, counts, snp)
+
+
+def _prepare_allele_frequencies(
+    pref, inds, pops, format, adjust_pseudohaploid, verbose, *, validate_format=True,
+):
+    dataset = _open_genotypes(pref, format, validate_format=validate_format)
+    indvec, popnames = _match_samples(dataset.ind.iid, dataset.ind.population, inds, pops)
+    indices = np.flatnonzero(indvec >= 0)
+    population_indices = indvec[indices]
+    nsnp = len(dataset.snp)
+    _log(
+        f"Reading {dataset.format} data: {nsnp} SNPs, {len(dataset.ind)} samples, "
+        f"{len(indices)} selected samples, {len(popnames)} populations",
+        verbose,
+    )
+    ntest = _ntest(adjust_pseudohaploid, nsnp)
+    if adjust_pseudohaploid and ntest > 0:
+        _log(f"Detecting pseudohaploid samples from first {ntest} SNPs", verbose)
+        geno = dataset.read(1, ntest, indices)
+        ploidy = _detect_pseudohaploid(geno, population_indices, adjust_pseudohaploid)
+    else:
+        ploidy = np.full(len(indices), 2.0)
+    return _AlleleFrequencyInput(dataset, indices, population_indices, popnames, ploidy)
 
 
 def iter_geno_to_afs(
@@ -747,40 +702,8 @@ def iter_geno_to_afs(
     """
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
-    dataset = _open_genotypes(pref, format)
-    individuals, snp, format = dataset.ind, dataset.snp, dataset.format
-    read_range = dataset.read
-
-    indvec, popnames = _match_samples(individuals.iid, individuals.population, inds, pops)
-    keep_inds = np.where(indvec >= 0)[0]
-    indvec_sub = indvec[keep_inds]
-    nsnp = len(snp)
-    _log(
-        f"Streaming {format} data: {nsnp} SNPs, {len(individuals)} samples, "
-        f"{len(keep_inds)} selected samples, {len(popnames)} populations",
-        verbose,
-    )
-    ntest = _ntest(adjust_pseudohaploid, nsnp)
-    if adjust_pseudohaploid and ntest > 0:
-        _log(f"Detecting pseudohaploid samples from first {ntest} SNPs", verbose)
-        test_geno = read_range(1, ntest, keep_inds)
-        ploidy = _detect_pseudohaploid(test_geno, indvec_sub, adjust_pseudohaploid)
-    else:
-        ploidy = np.full(len(indvec_sub), 2.0)
-
-    nchunks = math.ceil(nsnp / chunk_size) if nsnp else 0
-    chunk_label = "TGENO" if format == "tgeno" else format
-    for chunk_i, start in enumerate(range(1, nsnp + 1, chunk_size), start=1):
-        stop = min(start + chunk_size - 1, nsnp)
-        _log_chunk(chunk_label, chunk_i, nchunks, start, stop, verbose)
-        geno = read_range(start, stop, keep_inds)
-        afs, counts = _geno_to_af_arrays(geno, indvec_sub, popnames, ploidy)
-        chunk_snp = snp.iloc[start - 1:stop].reset_index(drop=True)
-        yield AfData(
-            pd.DataFrame(afs, index=chunk_snp.SNP, columns=popnames),
-            pd.DataFrame(counts, index=chunk_snp.SNP, columns=popnames),
-            chunk_snp,
-        )
+    prepared = _prepare_allele_frequencies(pref, inds, pops, format, adjust_pseudohaploid, verbose)
+    yield from prepared.iter_chunks(chunk_size, verbose)
 
 
 def weighted_row_means(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
@@ -789,16 +712,23 @@ def weighted_row_means(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
 
 
 def is_polymorphic(afs: pd.DataFrame) -> np.ndarray:
-    """True where a row has at least two finite values and they are not all equal."""
+    """True where both alleles occur among the observed populations.
+
+    Equal intermediate frequencies are still segregating. In particular,
+    retaining them is necessary for unbiased finite-sample F2 corrections.
+    Only sites fixed for the same allele everywhere (or entirely missing)
+    are excluded; one observed population can itself be polymorphic.
+    """
     arr = afs.to_numpy(float)
     finite_count = np.isfinite(arr).sum(axis=1)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="All-NaN slice encountered")
-        rng = np.nanmax(arr, axis=1) - np.nanmin(arr, axis=1)
-    return (finite_count > 1) & np.isfinite(rng) & (rng > 0)
+        maximum = np.nanmax(arr, axis=1)
+        minimum = np.nanmin(arr, axis=1)
+    return (finite_count > 0) & (maximum > 0) & (minimum < 1)
 
 
-def discard_from_aftable(
+def _aftable_keep_mask(
     afdat: AfData,
     maxmiss: float = 0,
     minmaf: float = 0,
@@ -810,10 +740,8 @@ def discard_from_aftable(
     transitions: bool = True,
     transversions: bool = True,
     keepsnps: Iterable[str] | None = None,
-) -> AfData:
-    snp = afdat.snpfile.copy().reset_index(drop=True)
-    afs = afdat.afs.reset_index(drop=True)
-    counts = afdat.counts.reset_index(drop=True)
+) -> np.ndarray:
+    snp, afs, counts = afdat.snpfile, afdat.afs, afdat.counts
     if keepsnps is not None:
         keep = snp["SNP"].isin(set(keepsnps)).to_numpy()
     else:
@@ -834,11 +762,12 @@ def discard_from_aftable(
                 minac = np.nanmin(cm[:, popmask], axis=1)
         poly = is_polymorphic(afs) if poly_only else np.ones(len(snp), dtype=bool)
         outgroupaf = afs[outpop].to_numpy(float) if outpop is not None else np.full(len(snp), 0.5)
-        chrom = pd.to_numeric(snp["CHR"], errors="coerce")
+        chromosome = snp["CHR"].reset_index(drop=True)
+        chrom = pd.to_numeric(chromosome, errors="coerce")
         nonnumeric = chrom.isna()
         if nonnumeric.any():
             chrom.loc[nonnumeric] = pd.to_numeric(
-                snp.loc[nonnumeric, "CHR"].astype(str).str.replace(r"[A-Za-z]+", "", regex=True),
+                chromosome.loc[nonnumeric].astype(str).str.replace(r"[A-Za-z]+", "", regex=True),
                 errors="coerce",
             )
         chrom_num = chrom.to_numpy()
@@ -876,6 +805,29 @@ def discard_from_aftable(
             & (transitions | (mut != "transition"))
             & (transversions | (mut != "transversion"))
         )
+    return keep
+
+
+def discard_from_aftable(
+    afdat: AfData,
+    maxmiss: float = 0,
+    minmaf: float = 0,
+    maxmaf: float = 0.5,
+    minac2: bool | int = False,
+    outpop: str | None = None,
+    auto_only: bool = True,
+    poly_only: bool = False,
+    transitions: bool = True,
+    transversions: bool = True,
+    keepsnps: Iterable[str] | None = None,
+) -> AfData:
+    keep = _aftable_keep_mask(
+        afdat, maxmiss, minmaf, maxmaf, minac2, outpop, auto_only,
+        poly_only, transitions, transversions, keepsnps,
+    )
+    snp = afdat.snpfile.copy().reset_index(drop=True)
+    afs = afdat.afs.reset_index(drop=True)
+    counts = afdat.counts.reset_index(drop=True)
     if not np.any(keep):
         raise ValueError("No SNPs remain after filtering")
     snp = snp.loc[keep].reset_index(drop=True)
