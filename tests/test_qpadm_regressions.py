@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,6 +9,9 @@ import pandas as pd
 
 import admixpy.fstats as f
 from admixpy.genotypes import AfData, _read_tgeno, discard_from_aftable, tgeno_to_afs
+
+
+qpadm_module = import_module("admixpy.qpadm")
 
 
 def allele_data():
@@ -88,7 +92,7 @@ class ModelValidationTests(unittest.TestCase):
     def test_optional_popdrop_preserves_weights_and_rank_tests(self):
         cache = fitting_cache()
         full = f.qpadm(cache, "T", ["S1", "S2"], ["R0", "R1", "R2"], verbose=False)
-        with patch("admixpy.qpadm._qpadm_popdrop", side_effect=AssertionError("unneeded subset fit")):
+        with patch.object(qpadm_module, "_qpadm_popdrop", side_effect=AssertionError("unneeded subset fit")):
             lean = f.qpadm(cache, "T", sources=["S1", "S2"], right=["R0", "R1", "R2"],
                            left_base="T", popdrop=False, verbose=False)
         self.assertIsNone(lean.popdrop)
@@ -101,7 +105,7 @@ class ModelValidationTests(unittest.TestCase):
         cache = fitting_cache()
         models = pd.DataFrame([{"target": "T", "left": ["S1", "S2"], "right": ["R0", "R1", "R2"]}])
         expected = f.qpadm_multi(cache, models, full_results=True, verbose=False).result.iloc[0].rankdrop
-        with patch("admixpy.qpadm._qpadm_popdrop", side_effect=AssertionError("unneeded subset fit")), \
+        with patch.object(qpadm_module, "_qpadm_popdrop", side_effect=AssertionError("unneeded subset fit")), \
              patch("admixpy.fstats._weights_covariance", side_effect=AssertionError("unneeded weight covariance")):
             actual = f.qpadm_multi(cache, models, full_results=False, verbose=False)
         pd.testing.assert_frame_equal(actual[expected.columns], expected)
@@ -131,7 +135,7 @@ class ExactPopdropTests(unittest.TestCase):
         iterations = 5
         with (
             patch("admixpy.fstats.qpadm_fit", wraps=f.qpadm_fit) as fit,
-            patch("admixpy.qpadm._qinv_from_cov", wraps=f._qinv_from_cov) as invert,
+            patch.object(qpadm_module, "_qinv_from_cov", wraps=f._qinv_from_cov) as invert,
         ):
             actual = f.qpadm(
                 cache, "T", sources, right, fudge=fudge, fudge_twice=True,
@@ -242,8 +246,6 @@ class ExactPopdropTests(unittest.TestCase):
 
 class OptimizationRegressionTests(unittest.TestCase):
     def test_qpwave_reuses_covariance_factors_across_ranks(self):
-        from importlib import import_module
-
         wave = import_module("admixpy.qpwave")
         rng = np.random.default_rng(42)
         matrix = rng.normal(size=(3, 3))
