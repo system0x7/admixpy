@@ -67,6 +67,21 @@ A model that is not rejected is not uniquely established as the historical model
 See [qpAdm and qpWave](REFERENCE.md#qpadm-and-qpwave) for rank tests, source
 subsets, rotating models, batching, and result fields.
 
+## F2 mixture models
+
+```python
+fit = ap.f2_model(prefix, "Target", ["SourceA", "SourceB"],
+                  ["Outgroup", "ReferenceA", "ReferenceB", "ReferenceC"])
+print(fit)
+print(fit.weights)
+```
+
+`f2_model` fits nonnegative weights that sum to one to matched-SNP F2
+contrasts. Its fit p-value is asymptotically conservative, so check source
+resolution and held-out diagnostics alongside the fit. `f2_model_multi`
+compares named source sets on a shared panel. See the [F2 model reference](REFERENCE.md#f2-models)
+and [synthetic comparison with qpAdm](REFERENCE.md#synthetic-comparison-with-qpadm).
+
 ## SNP coverage and shared panels
 
 ```python
@@ -174,6 +189,7 @@ See [screening](REFERENCE.md#exploratory-source-screening) for scoring and outpu
 | f-statistics and differentiation | `f2`, `fst`, `f3`, `f4` | [Statistics](REFERENCE.md#statistics) |
 | Relative affinity and ancestry ratios | `f4_proximity`, `f4_ratio` | [Statistics](REFERENCE.md#statistics) |
 | Exploratory source mixtures | `screening` | [Screening](REFERENCE.md#exploratory-source-screening) |
+| Constrained F2 mixtures | `f2_model`, `f2_model_multi` | [F2 models](REFERENCE.md#f2-models) |
 | Ancestry models and rank tests | `qpadm`, `qpwave`, batch and rotation helpers | [Models](REFERENCE.md#qpadm-and-qpwave) |
 | Reference PCA and projection | `pca`, `read_pca`, `write_pca` | [PCA](REFERENCE.md#pca-and-projection) |
 | Single-pulse dating | `admixture_date` | [Dating](REFERENCE.md#admixture-dating) |

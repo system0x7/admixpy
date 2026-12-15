@@ -1,4 +1,4 @@
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 from .fstats import (
     BlockStats,
@@ -70,6 +70,7 @@ from .coverage import SNPCountsResult, snp_counts
 from .ratios import F4RatioResult, f4_ratio
 from .admixture_date import AdmixtureDateResult, admixture_date
 from .screening import ScreeningResult, screening
+from .f2_model import F2ModelMultiResult, F2ModelResult, f2_model, f2_model_multi
 from .pca import PCAModel, PCAResult, pca, read_pca, write_pca
 
 __all__ = [
@@ -80,6 +81,8 @@ __all__ = [
     "AdmixtureDateResult",
     "BlockStats",
     "F2Blocks",
+    "F2ModelMultiResult",
+    "F2ModelResult",
     "F4BlockCache",
     "F4ModelCache",
     "F4RatioResult",
@@ -102,6 +105,8 @@ __all__ = [
     "est_to_loo",
     "f2",
     "f2_from_geno",
+    "f2_model",
+    "f2_model_multi",
     "f3",
     "f3_from_f2",
     "f3_stats_from_geno",

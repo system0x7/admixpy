@@ -15,6 +15,7 @@ import pandas as pd
 from scipy import linalg
 
 from . import fstats as _fstats
+from ._resolution import resolution_lines, source_resolution, validate_threshold
 from .fstats import (
     F2Blocks, F4BlockCache, F4ModelCache, _as_pop_list, _chi2_sf, _default_genotype_allsnps,
     _format_number, _format_pvalue, _format_significant, _models_frame,
@@ -34,6 +35,9 @@ class QpAdmResult:
     f4: pd.DataFrame | None = None
     qpwave: QpWaveStats | None = None
     weight_cov: np.ndarray | None = None
+    residuals: pd.DataFrame | None = None
+    diagnostics: dict | None = None
+    resolution: pd.DataFrame | None = None
 
     @staticmethod
     def _display_frame(
@@ -45,8 +49,8 @@ class QpAdmResult:
         for col in out.select_dtypes(include=[np.number]).columns:
             if col in {"p", "p_nested"}:
                 out[col] = out[col].map(_format_pvalue)
-            elif col == "se":
-                out[col] = out[col].map(lambda x: _format_significant(x, 2))
+            elif col in {"se", "residual"}:
+                out[col] = out[col].map(lambda x: _format_significant(x, 2 if col == "se" else 6))
             else:
                 decimals = 3 if col == "weight" else 2
                 out[col] = out[col].map(lambda x, d=decimals: _format_number(x, d))
@@ -61,16 +65,29 @@ class QpAdmResult:
         return _format_pvalue(x)
 
     def __repr__(self) -> str:
-        lines = [f"QpAdmResult(target={self.target!r})", "", "weights:"]
+        lines = [f"QpAdmResult(target={self.target!r})", "", "Model fit (rank test)"]
+        lines.append(self._display_frame(self.rankdrop.head(1), ["f4rank", "dof", "chisq", "p"]))
+        lines.extend(["", "Weights"])
         lines.append(self._display_frame(self.weights, ["left", "weight", "se", "z"]))
-        lines.extend(["", "rankdrop:"])
-        lines.append(self._display_frame(self.rankdrop, ["f4rank", "dof", "chisq", "p", "p_nested"]))
-        if self.popdrop is not None:
-            lines.extend(["", "popdrop:"])
+        if self.diagnostics is not None:
+            d = self.diagnostics
+            lines.extend(["", f"Right baseline: {d['right_base']} | blocks: {d['n_blocks']} | "
+                          f"weight-system condition: {_format_significant(d['weight_condition'], 3)}"])
+            if d['ill_conditioned']:
+                lines.append("Warning: weight system is ill-conditioned; weights may be unstable.")
+            if d['outside_simplex']:
+                lines.append("Warning: one or more unconstrained weights lie outside [0, 1].")
+        lines.extend(resolution_lines(self.resolution))
+        if self.residuals is not None:
+            lines.extend(["", "F4 mixture residuals by reference (mixture - target, expected 0)"])
+            lines.append(self._display_frame(self.residuals, ["reference", "residual"]))
+        if self.popdrop is not None and len(self.left) > 1:
+            lines.extend(["", "Source removal (full table: result.popdrop)"])
+            shown = self.popdrop.loc[self.popdrop['wt'] == 1] if 'wt' in self.popdrop else self.popdrop
             lines.append(
                 self._display_frame(
-                    self.popdrop,
-                    ["pat", "dropped", "f4rank", "dof", "chisq", "p", "feasible", "status"],
+                    shown,
+                    ["dropped", "dof", "chisq", "p", "feasible"],
                     max_colwidth=72,
                 )
             )
@@ -95,6 +112,12 @@ class QpAdmResult:
             out["qpwave"] = self.qpwave
         if self.weight_cov is not None:
             out["weight_cov"] = self.weight_cov
+        if self.residuals is not None:
+            out["residuals"] = self.residuals
+        if self.diagnostics is not None:
+            out["diagnostics"] = self.diagnostics
+        if self.resolution is not None:
+            out["resolution"] = self.resolution
         return out
 
 
@@ -465,8 +488,11 @@ def qpadm(
     verbose: bool = True,
     *,
     popdrop: bool = True,
+    resolution_threshold: float | None = 0.10,
     **kwargs,
 ) -> QpAdmResult:
+    """Fit qpAdm and report local pair sensitivity in result.resolution."""
+    validate_threshold(resolution_threshold)
     if not isinstance(target, str):
         raise TypeError("target must be a population name string; positional qpadm order is qpadm(data, target, left, right)")
     if left is not None and sources is not None:
@@ -510,6 +536,36 @@ def qpadm(
         f4["est"] = xmat.reshape(-1)
         f4["fit"] = fit["fitted"].reshape(-1)
         f4["diff"] = f4["est"] - f4["fit"]
+    # xmat rows are f4(source, target; reference, right_base).  Their
+    # weighted sum is the fitted mixture-versus-target contrast, not the
+    # elementwise residual of the low-rank qpWave matrix approximation.
+    residuals = pd.DataFrame({
+        "reference": qpw.col_pops,
+        "right_base": qpw.right_base,
+        "residual": np.asarray(fit["weights"]) @ xmat,
+    })
+    if rank:
+        weight_design = np.column_stack([fit["A"], np.ones(len(sources))]).T
+        weight_condition = float(np.linalg.cond(weight_design.T @ weight_design))
+    else:
+        weight_condition = 1.0
+    diagnostics = {
+        "right_base": qpw.right_base,
+        "n_blocks": len(qpw.f4.block_lengths),
+        "weight_condition": weight_condition,
+        "ill_conditioned": not np.isfinite(weight_condition) or weight_condition > 1e12,
+        "outside_simplex": bool(np.any((fit["weights"] < 0) | (fit["weights"] > 1))),
+    }
+    resolution = None
+    if resolution_threshold is not None:
+        w = np.asarray(fit["weights"])
+        # The f4 matrix already subtracts the target from each source.
+        cov4 = qpw.cov.reshape(xmat.shape + xmat.shape)
+        residual_cov = np.einsum("i,iajb,j->ab", w, cov4, w, optimize=True)
+        resolution = source_resolution(
+            sources, w, xmat, residual_cov, resolution_threshold,
+            available=diagnostics["n_blocks"] > xmat.shape[1],
+        )
     return QpAdmResult(
         target=target,
         left=sources,
@@ -520,6 +576,9 @@ def qpadm(
         f4=f4,
         qpwave=qpw_out,
         weight_cov=weight_cov,
+        residuals=residuals,
+        diagnostics=diagnostics,
+        resolution=resolution,
     )
 
 
@@ -544,13 +603,13 @@ def qpadm_multi(
             raise ValueError(f"Model {model_i}: {err}") from None
     if models.empty:
         return pd.DataFrame()
-    qpadm_keys = {"fudge", "fudge_twice", "iterations", "getcov", "return_f4", "return_stats", "return_cov", "popdrop"}
+    qpadm_keys = {"fudge", "fudge_twice", "iterations", "getcov", "return_f4", "return_stats", "return_cov", "popdrop", "resolution_threshold"}
     if "allsnps" not in kwargs:
         kwargs["allsnps"] = _default_genotype_allsnps(data)
     resampling = _validate_resampling(kwargs.pop("resampling", "pairwise_counts"))
     qpadm_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in qpadm_keys}
     if not full_results:
-        qpadm_kwargs.update(getcov=False, popdrop=False, return_f4=False, return_stats=False, return_cov=False)
+        qpadm_kwargs.update(resolution_threshold=None, getcov=False, popdrop=False, return_f4=False, return_stats=False, return_cov=False)
     source = (
         _fstats.f4_model_cache(data, models, resampling=resampling, verbose=verbose, **kwargs)
         if use_cache
@@ -696,7 +755,7 @@ def qpadm_rotate(
         raise ValueError("on_error must be 'raise' or 'record'")
     if getcov and not full_results:
         raise ValueError("getcov=True requires full_results=True")
-    unsupported = {"popdrop", "return_f4", "return_stats", "return_cov", "sources", "left", "right"} & kwargs.keys()
+    unsupported = {"resolution_threshold", "popdrop", "return_f4", "return_stats", "return_cov", "sources", "left", "right"} & kwargs.keys()
     if unsupported:
         raise TypeError(f"Unsupported rotation options: {', '.join(sorted(unsupported))}")
     models = qpadm_rotate_models(leftright, target, rightfix, source_sizes=source_sizes)
@@ -729,7 +788,7 @@ def qpadm_rotate(
                         if isinstance(source, F4BlockCache) else source)
         try:
             result = qpadm(model_source, target, row.left, row.right, popdrop=False,
-                           getcov=getcov, verbose=False, **fit_options, **qp_kwargs)
+                           getcov=getcov, resolution_threshold=None, verbose=False, **fit_options, **qp_kwargs)
         except (ValueError, np.linalg.LinAlgError) as error:
             if on_error == "raise":
                 raise

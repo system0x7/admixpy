@@ -101,6 +101,28 @@ class ModelValidationTests(unittest.TestCase):
         pd.testing.assert_frame_equal(full.rankdrop, lean.rankdrop)
         np.testing.assert_allclose(lean.weights.weight, [.4, .6], atol=1e-6)
 
+    def test_report_exposes_weighted_f4_contrasts_and_preserves_tables(self):
+        result = f.qpadm(fitting_cache(), "T", ["S1", "S2"], ["R0", "R1", "R2"],
+                         return_stats=True, return_f4=True, verbose=False)
+        expected = result.weights.weight.to_numpy() @ result.qpwave.matrix
+        np.testing.assert_allclose(result.residuals.residual, expected)
+        self.assertEqual(result.residuals.reference.tolist(), ["R1", "R2"])
+        self.assertEqual(result.diagnostics["right_base"], "R0")
+        self.assertEqual(result.diagnostics["n_blocks"], 8)
+        self.assertEqual(result.to_dict()["residuals"].shape, (2, 3))
+        self.assertIn("F4 mixture residuals", repr(result))
+        self.assertIn("Source removal", repr(result))
+        self.assertIsNotNone(result.f4)
+        self.assertEqual(len(result.rankdrop), 2)
+
+    def test_one_source_report_and_ill_conditioning_diagnostic(self):
+        result = f.qpadm(fitting_cache(), "T", ["S1"], ["R0", "R1", "R2"],
+                         getcov=False, verbose=False)
+        self.assertEqual(result.diagnostics["weight_condition"], 1.)
+        self.assertNotIn("Source removal", repr(result))
+        result.diagnostics["ill_conditioned"] = True
+        self.assertIn("ill-conditioned", repr(result))
+
     def test_summary_batch_skips_covariance_and_subset_fits(self):
         cache = fitting_cache()
         models = pd.DataFrame([{"target": "T", "left": ["S1", "S2"], "right": ["R0", "R1", "R2"]}])

@@ -2,6 +2,14 @@
 
 All notable changes to AdmixPy are documented in this file.
 
+## 1.4.0 - 2026-12-15
+
+- Add `f2_model` and `f2_model_multi` for constrained F2 mixture fits,
+  matched SNP panels, fit and coverage diagnostics, and held-out chromosome checks.
+- Add qpAdm mixture residuals, weight-system diagnostics, and local source-pair
+  resolution diagnostics shared with F2 models.
+- Add a paired synthetic benchmark comparing F2 models with qpAdm.
+
 ## 1.3.0 - 2026-12-01
 
 - Add streaming `snp_counts` and `SNPCountsResult` for individual and population

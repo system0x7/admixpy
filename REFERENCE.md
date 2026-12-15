@@ -170,6 +170,22 @@ and optionally source-subset fits. `getcov=False` skips weight uncertainty.
 covariance and fitting solves; `fudge_twice` controls the additional covariance
 regularization path. `iterations` controls alternating fitting updates.
 
+The result display leads with the full-model rank test, unconstrained weights,
+and one-source removals. The complete tables remain available as `weights`,
+`rankdrop`, and `popdrop`. `residuals` contains, for each non-baseline right
+reference, the weighted sum of `f4(source, target; reference, right_base)`.
+It is a mixture-versus-target contrast expected to be zero under the fitted
+model, not the elementwise residual of the low-rank matrix fit. These contrasts
+share a baseline and fitted weights and are correlated; they are descriptive,
+not separate significance tests. With `allsnps=True`, individual f4 estimates
+may use different SNP panels. `diagnostics` records the baseline, number of
+blocks, the condition number of the weight-solving normal matrix, and flags for
+an ill-conditioned weight system (condition number above 1e12) or weights outside
+the unit interval. The condition threshold is a numerical warning, not a
+statistical test of source resolution. A one-source model has condition 1 and
+no estimable weight SE. `return_f4=True` still exposes the original matrix-fit
+residuals in `f4`, which are a different diagnostic.
+
 `qpwave` tests specified ranks of the matrix of f4 contrasts. Bases default
 to the first population on each side. `ranks=None` tests all ranks with positive
 degrees of freedom. `rcond` controls singular-value cutoffs; `diag` adds a
@@ -1075,7 +1091,57 @@ screening(
 
 ### Model API
 
-[qpadm](#qpadm) · [qpadm_multi](#qpadm_multi) · [qpadm_rotate](#qpadm_rotate) · [qpadm_rotate_models](#qpadm_rotate_models) · [qpwave](#qpwave) · [qpwave_multi](#qpwave_multi)
+[F2 models](#f2-models) · [qpadm](#qpadm) · [qpadm_multi](#qpadm_multi) · [qpadm_rotate](#qpadm_rotate) · [qpadm_rotate_models](#qpadm_rotate_models) · [qpwave](#qpwave) · [qpwave_multi](#qpwave_multi)
+
+#### F2 models
+
+```python
+f2_model(data, target, sources, references, *, overlap="common",
+         reference_baseline=None, blgsize=0.05, poly_only=False, alpha=0.05,
+         heldout=True, resolution_threshold=0.10, transitions=True,
+         transversions=True, auto_only=True, keepsnps=None, format=None,
+         adjust_pseudohaploid=True, chunk_size=250_000, stream=None, verbose=True)
+f2_model_multi(data, target, models, references, **options)
+```
+
+Fit nonnegative, sum-to-one source weights to matched-SNP F2 contrasts.
+`f2_model_multi` takes a mapping of model names to source lists and matches
+SNPs across their candidate sources. At least three references are required,
+and target, sources and references must be distinct. The default `common` overlap
+uses a shared panel, while `per-contrast` matches SNPs within each contrast and can
+use a listed `reference_baseline`. For genotype input, `stream=None` caches
+allele frequencies when their estimated size is at most 256 MiB. Set it to
+`True` or `False` to choose streaming or caching explicitly.
+
+Single-model results contain `summary`, `weights`, `residuals`, `heldout`,
+`coverage`, `settings` and `resolution`. Batch results include combined model
+and weight tables and individual results indexed by model name. The fit
+p-value is asymptotically conservative. Examine source resolution and
+held-out chromosome diagnostics alongside the fit. A non-rejected model does
+not establish a unique history.
+
+##### Synthetic comparison with qpAdm
+
+In a paired simulation with 40 replicates per condition, 60 training blocks
+of 150 sites each, and seven informative references, the two methods used the
+same SNPs. For a true 65/35 mixture, source-weight RMSE was 0.0367 for both
+methods with complete observations. With simulated pseudohaploid and missing
+data, RMSE was 0.3102 for `f2_model` and 0.4544 for unconstrained qpAdm, and
+qpAdm weights fell outside [0, 1] in 10 of 40 replicates. The constrained
+estimator cannot produce such weights. These small simulations are illustrative,
+not evidence of general superiority: both methods were imprecise at low
+coverage, and performance depends on sources, references and missingness.
+
+The simulation also tests boundary, omitted-source and outside-simplex models,
+including a reference panel blind to the omitted source. After installing
+AdmixPy, reproduce it from a checkout with:
+
+```bash
+python benchmarks/f2_model_simulation.py --replicates 40 --reference-panel both --out-dir results
+```
+
+See the [benchmark script](benchmarks/f2_model_simulation.py) for the design
+and metrics.
 
 #### qpadm
 
@@ -1096,11 +1162,52 @@ qpadm(
     verbose=True,
     *,
     popdrop=True,
+    resolution_threshold=0.10,
     **kwargs,
 )
 ```
 
 Return QpAdmResult for one target/source/reference model.
+
+#### Source resolution in qpAdm and F2 models
+
+`qpadm` and `f2_model` show the eight most sensitive source pairs by default.
+Use `result.resolution` for all pairs. Full results from `qpadm_multi` and
+individual fits in `f2_model_multi` include the same table. Single-source
+fits have an empty table. Set `resolution_threshold=None` to skip this step.
+
+```python
+fit = ap.qpadm(data, target, sources, right, resolution_threshold=0.05)
+print(fit.resolution)
+fit = ap.f2_model(data, target, sources, right)
+print(fit.resolution.query("status == 'prefer sum'"))
+```
+
+The default tolerance of 0.10 means ten percentage points on a local
+one-standard-deviation scale. This is a reporting choice. It leaves weights,
+standard errors and fit tests unchanged.
+
+For each pair A and B, `split_noise` measures sensitivity of (A − B)/2.
+Moving 0.10 from B to A changes this contrast by 0.10. `sum_noise`
+measures sensitivity of A + B, shown as missing for two-source models
+because the sum is fixed. `combined_weight` is the fitted sum.
+
+* **prefer sum** means the split exceeds tolerance while the sum stays within it.
+* **weak split** means the split exceeds tolerance and the sum is also weak or fixed.
+* **weak sum** means only the sum exceeds tolerance.
+* **within tolerance** means the measured sensitivities stay within tolerance.
+* **unavailable** indicates insufficient blocks or unusable residual covariance.
+  Infinite sensitivity indicates an unidentifiable direction in the source profiles.
+
+The calculation whitens the source contrasts using the residual covariance
+at the fitted weights, then inverts the singular values on the sum-zero
+weight subspace. All other weights can vary. A weak split can therefore
+reflect ambiguity involving a third source. The calculation ignores
+nonnegativity constraints even at an F2 boundary and works with
+`getcov=False` in qpAdm. It does not use qpAdm jackknife weight errors.
+Treat these estimates as local sensitivity diagnostics. They cannot certify
+ancestry recovery, rescue infeasible or rejected fits, or account for biased
+proxies. Validate proposed groups with independent donor mixtures.
 
 #### qpadm_multi
 
