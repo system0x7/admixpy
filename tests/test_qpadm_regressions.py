@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import warnings
 from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
@@ -45,6 +46,21 @@ def fitting_cache():
     est = np.array([.3, .6, -.2, -.4])
     loo = est[:, None] + np.random.default_rng(16).normal(0, .001, (4, 8))
     return f.F4BlockCache(f.BlockStats(rows, loo, np.ones(8), "f4", loo, est, np.eye(4)))
+
+
+class WeightSolverTests(unittest.TestCase):
+    def test_small_contrasts_preserve_weights(self):
+        for scale in (1., 1e-8, 1e-9):
+            with self.subTest(scale=scale), warnings.catch_warnings():
+                warnings.simplefilter("error", qpadm_module.linalg.LinAlgWarning)
+                matrix = scale * np.array([[1.], [-3.]])
+                fit = qpadm_module.qpadm_weights(matrix, np.eye(2), rank=1, iterations=0)
+                np.testing.assert_allclose(fit["weights"], [.75, .25], atol=1e-7)
+
+    def test_lower_rank_returns_minimum_norm_weights(self):
+        matrix = np.array([[1.], [-2.], [3.]])
+        fit = qpadm_module.qpadm_weights(matrix, np.eye(3), rank=1)
+        np.testing.assert_allclose(fit["weights"], np.array([6., 9., 4.]) / 19)
 
 
 class ModelValidationTests(unittest.TestCase):

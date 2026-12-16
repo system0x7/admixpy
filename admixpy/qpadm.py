@@ -175,12 +175,10 @@ def qpadm_weights(
         b = _qpadm_opt_b(a, xmat, qinv, fudge)
     x = np.column_stack([a, np.ones(a.shape[0])]).T
     y = np.concatenate([np.zeros(rank), [1.0]])
-    rhs = x.T @ x
-    lhs = x.T @ y
-    try:
-        w = linalg.solve(rhs, lhs, assume_a="sym")
-    except linalg.LinAlgError:
-        w = linalg.pinv(rhs) @ lhs
+    # Solve A.T @ w = 0 and sum(w) = 1 directly. Forming x.T @ x
+    # squares the condition number and is singular for lower-rank fits.
+    # SVD gives the minimum-norm weights when the solution is nonunique.
+    w = np.linalg.lstsq(x, y, rcond=None)[0]
     return {"weights": w / np.sum(w), "A": a, "B": b}
 
 

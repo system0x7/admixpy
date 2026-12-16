@@ -2,6 +2,11 @@
 
 All notable changes to AdmixPy are documented in this file.
 
+## 1.4.1 - 2026-12-17
+
+- Improve qpAdm weight accuracy for small f4 contrasts by solving the weight
+  equations directly. Lower-rank fits now use minimum-norm weights.
+
 ## 1.4.0 - 2026-12-15
 
 - Add `f2_model` and `f2_model_multi` for constrained F2 mixture fits,
